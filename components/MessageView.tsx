@@ -2217,6 +2217,7 @@ function ToolFieldRows({ fields }: { fields: ToolField[] }) {
 }
 
 function formatCustomType(type: string): string {
+  if (type === "pi-web:pod-restarted") return "Pod restarted";
   return type || "extension";
 }
 

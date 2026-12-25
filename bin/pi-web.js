@@ -27,6 +27,13 @@ const { rotatePreviewSecrets, getRotationWarning } = require("./rotate-preview-s
 const { openInBrowser } = require("./browser-opener");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { createRunRecordTracker, getOpenUrl, getRunDir } = require("./run-records");
+const {
+  buildNextEnv,
+  ensureRestartStateOnStart,
+  recordPlannedTermination,
+  recordUnexpectedChildExit,
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+} = require("./pi-web-launch-env");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { getPackageVersion, runCommand } = require("./pi-web-commands");
 
@@ -121,10 +128,31 @@ function startServer({ port, hostname, openBrowser }) {
 
   // Always run next's JS entry with node directly — avoids .bin symlink issues
   // and path-with-spaces problems on Windows when shell: true is used.
+  // Raise Node's heap allowance above the inherited 6 GiB container setting
+  // and lower Bili's resident-session defaults before Next starts.
+  ensureRestartStateOnStart(process.env);
+  let plannedTermination = false;
+  process.once("SIGTERM", () => {
+    plannedTermination = true;
+    try {
+      recordPlannedTermination(process.env);
+    } catch (error) {
+      console.error("[pi-web] could not record planned restart:", error.message);
+    }
+  });
+  process.once("SIGINT", () => { plannedTermination = true; });
   const child = spawn(process.execPath, getNextNodeArgs(nextBin, nextArgs), {
     cwd: pkgDir,
     stdio: ["inherit", "pipe", "inherit"],
-    env: { ...process.env, PI_WEB_HOSTNAME: hostname },
+    env: buildNextEnv(process.env, hostname),
+  });
+  child.once("exit", (code, signal) => {
+    if (plannedTermination) return;
+    try {
+      recordUnexpectedChildExit(process.env, code, signal);
+    } catch (error) {
+      console.error("[pi-web] could not record unexpected restart:", error.message);
+    }
   });
   wireChildProcessLifecycle(child);
 

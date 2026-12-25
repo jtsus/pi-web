@@ -50,6 +50,8 @@ import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
+import { createContextImageBudgetExtension } from "./context-image-budget";
+import { clearActiveRun, recordActiveRun } from "./run-journal";
 import { createPiWebBuiltinExtensions, createSubagentCodemodeExtension, createSubagentMcpExtensions } from "./builtin-extensions";
 import type { McpHost } from "./mcp-host";
 import { mcpPromptPreparation, type McpCommandCandidate } from "./mcp-command";
@@ -331,6 +333,8 @@ export class AgentSessionWrapper {
   private activeMutatingCommands = 0;
   private sessionReplacement: "fork" | "clone" | null = null;
   private agentRunNeedsCompletion = false;
+  // Whether this process wrote an active-run journal for the current run.
+  private activeRunRecorded = false;
   // Whether the last run ended because it was stopped (pi 1.1's `agent_settled.aborted`), not finished.
   private lastRunAborted = false;
   private promptAdmissionTail: Promise<void> = Promise.resolve();
@@ -450,8 +454,12 @@ export class AgentSessionWrapper {
       if (event.type === "agent_start") {
         this.agentRunNeedsCompletion = true;
         this.lastRunAborted = false;
+        this.recordActiveRunForJournal();
       }
-      if (event.type === "agent_settled") this.lastRunAborted = event.aborted === true;
+      if (event.type === "agent_settled") {
+        this.lastRunAborted = event.aborted === true;
+        this.clearActiveRunForJournal();
+      }
       if (event.type === "agent_end") {
         invalidateSessionListCache();
         // Every tool call of the run has finished; nothing is left to replay.
@@ -512,6 +520,35 @@ export class AgentSessionWrapper {
       for (const id of this.activeToolEvents.keys()) {
         if (id.startsWith(nestedPrefix)) this.activeToolEvents.delete(id);
       }
+    }
+  }
+
+  private recordActiveRunForJournal(): void {
+    // Subagent runs are tracked by their parent and should not each get a
+    // restart prompt; their session is resumed through the main run instead.
+    if (this.suppressCompletionNotifications) return;
+    try {
+      const sessionFile = this.sessionFile;
+      const cwd = this.cwd;
+      if (!sessionFile || !cwd) return;
+      this.activeRunRecorded = recordActiveRun({
+        sessionId: this.sessionId,
+        sessionFile,
+        cwd,
+      }) !== null;
+    } catch {
+      // A minimal SDK session in tests may not expose a session manager.
+    }
+  }
+
+  private clearActiveRunForJournal(): void {
+    if (this.suppressCompletionNotifications) return;
+    if (!this.activeRunRecorded) return;
+    this.activeRunRecorded = false;
+    try {
+      clearActiveRun(this.sessionId);
+    } catch {
+      // The journal is best effort; a failed clear leaves a resume candidate.
     }
   }
 
@@ -2657,6 +2694,7 @@ export async function startRpcSession(
         ?? (chatOnly ? subagentResources.appendSystemPrompt[0] ?? "" : undefined),
     }) : undefined;
     const subagentExtensionFactories = [
+      createContextImageBudgetExtension(),
       ...(subagentCodemode ? [subagentCodemode] : []),
       ...(subagentMcp && subagentResources
         ? [...subagentMcp.extensions, createSubagentMcpPolicyExtension(() => subagentResources)]
@@ -2671,7 +2709,7 @@ export async function startRpcSession(
         ? {
             ...subagentExtensionLoaderOptions(subagentResources),
             ...skillsBinding!.loaderOptions,
-            ...(subagentExtensionFactories.length > 0 ? { extensionFactories: subagentExtensionFactories } : {}),
+            extensionFactories: subagentExtensionFactories,
             noPromptTemplates: true,
             noThemes: true,
             noContextFiles: true,
@@ -2684,9 +2722,10 @@ export async function startRpcSession(
             appendSystemPrompt: subagentResources.appendSystemPrompt,
           }
         : chatOnly
-          ? { ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS, extensionFactories: [exactSystemPromptExtension] }
+          ? { ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS, extensionFactories: [createContextImageBudgetExtension(), exactSystemPromptExtension] }
         : {
             extensionFactories: [
+              createContextImageBudgetExtension(),
               ...(builtins?.extensions ?? []),
               createReadOnlyMcpPolicyExtension(),
               createProjectCommandBashExtension({
