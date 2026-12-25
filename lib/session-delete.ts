@@ -27,6 +27,7 @@ import {
 } from "./session-reader";
 import { sessionPathKey } from "./session-path";
 import { forgetSessionUiState } from "./session-ui-state";
+import { removeActiveRunForSession } from "./run-journal";
 import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
 import type { SessionEntry } from "./types";
 
@@ -226,6 +227,7 @@ export async function deleteSessions(
   }
 
   for (const deletedId of deletedSessionIds) {
+    removeActiveRunForSession(deletedId);
     try { await abortSubagent(deletedId); } catch { /* ordinary session, idle or completed */ }
     await getRpcSession(deletedId)?.shutdown();
   }

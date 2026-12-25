@@ -1,0 +1,180 @@
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { existsSync, readFileSync, rmSync } from "fs";
+import { join } from "path";
+import { getRpcSession, startRpcSession } from "./rpc-manager";
+import {
+  getActiveRunPath,
+  isActiveRunOwnerAlive,
+  listActiveRuns,
+  removeActiveRunForSession,
+  type ActiveRunRecord,
+} from "./run-journal";
+
+export const POD_RESTART_CUSTOM_TYPE = "pi-web:pod-restarted";
+export const RESTART_STATE_FILE_NAME = "pi-web-restart-state.json";
+export const DEFAULT_RESTART_REASON = "an unexpected restart";
+
+interface RestartState {
+  state?: string;
+  reason?: string;
+}
+
+function getRestartStatePath(agentDir: string): string {
+  return join(agentDir, RESTART_STATE_FILE_NAME);
+}
+
+/** Reason recorded by the launcher before restarting, else the platform default. */
+export function readRestartReason(
+  env: Record<string, string | undefined> = process.env,
+  agentDir = getAgentDir(),
+): string {
+  const fromEnv = env.PI_WEB_RESTART_REASON?.trim();
+  if (fromEnv) return cleanReason(fromEnv);
+  try {
+    const parsed = JSON.parse(readFileSync(getRestartStatePath(agentDir), "utf8")) as RestartState;
+    if (typeof parsed.reason === "string" && parsed.reason.trim()) {
+      return cleanReason(parsed.reason);
+    }
+  } catch {
+    // Missing or unreadable state is itself a restart without details.
+  }
+  return DEFAULT_RESTART_REASON;
+}
+
+export function buildRestartMessage(reason: string): string {
+  return `The pod has been rebooted due to ${cleanReason(reason)}. Continue working.`;
+}
+
+function cleanReason(reason: string): string {
+  const cleaned = reason.trim().replace(/[\s.]+$/, "");
+  return cleaned || DEFAULT_RESTART_REASON;
+}
+
+export function clearRestartState(agentDir = getAgentDir()): void {
+  try {
+    rmSync(getRestartStatePath(agentDir), { force: true });
+  } catch {
+    // Best effort; a stale state is overwritten by the next launcher.
+  }
+}
+
+export interface RecoveryDependencies {
+  agentDir?: string;
+  reason?: string;
+  log?: Pick<Console, "warn" | "error" | "info">;
+  listRuns?: () => { path: string; record: ActiveRunRecord }[];
+  isOwnerAlive?: (record: ActiveRunRecord) => boolean;
+  removeRun?: (sessionId: string) => void;
+  getSession?: typeof getRpcSession;
+  startSession?: typeof startRpcSession;
+  sendRestartMessage?: (
+    session: { inner: { sendCustomMessage: (message: {
+      customType: string;
+      content: string;
+      display: boolean;
+    }, options: { triggerTurn: boolean }) => Promise<unknown> } },
+    content: string,
+  ) => Promise<unknown>;
+  sessionFileExists?: (path: string) => boolean;
+}
+
+/**
+ * Resume runs that were in flight when the previous server process died.
+ * Journals written by a live process are left alone, as are sessions the user
+ * already started again during boot. The custom message is visible in the
+ * transcript and injected as the next user context so the agent continues.
+ */
+export async function recoverInterruptedSessions(
+  dependencies: RecoveryDependencies = {},
+): Promise<number> {
+  const agentDir = dependencies.agentDir ?? getAgentDir();
+  const log = dependencies.log ?? console;
+  const reason = dependencies.reason ?? readRestartReason(process.env, agentDir);
+  const listRuns = dependencies.listRuns ?? (() => listActiveRuns(agentDir));
+  const isOwnerAlive = dependencies.isOwnerAlive ?? isActiveRunOwnerAlive;
+  const removeRun = dependencies.removeRun ?? ((sessionId: string) => removeActiveRunForSession(sessionId, agentDir));
+  const getSession = dependencies.getSession ?? getRpcSession;
+  const startSession = dependencies.startSession ?? startRpcSession;
+  const sessionFileExists = dependencies.sessionFileExists ?? existsSync;
+  const sendRestartMessage = dependencies.sendRestartMessage ?? (async (session, content) => {
+    await session.inner.sendCustomMessage({
+      customType: POD_RESTART_CUSTOM_TYPE,
+      content,
+      display: true,
+    }, { triggerTurn: true });
+  });
+
+  let resumed = 0;
+  let runs: { path: string; record: ActiveRunRecord }[];
+  try {
+    runs = listRuns();
+  } catch (error) {
+    log.warn("[pi-web] could not read interrupted session journals:", error);
+    return 0;
+  }
+
+  for (const { record } of runs) {
+    if (isOwnerAlive(record)) continue;
+    removeRun(record.sessionId);
+    if (!sessionFileExists(record.sessionFile)) {
+      log.warn(`[pi-web] not resuming ${record.sessionId}: its session file is gone`);
+      continue;
+    }
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession(record.sessionId);
+      if (!session) {
+        const started = await startSession(record.sessionId, record.sessionFile, record.cwd);
+        session = started.session;
+      }
+    } catch (error) {
+      log.error(
+        `[pi-web] could not reopen interrupted session ${record.sessionId}:`,
+        error instanceof Error ? error.message : error,
+      );
+      continue;
+    }
+    if (!session || !session.isAlive()) continue;
+    // The user may have prompted it while the server was booting.
+    if (session.isRunning()) continue;
+    try {
+      await session.waitUntilReady();
+    } catch (error) {
+      log.error(
+        `[pi-web] could not prepare interrupted session ${record.sessionId}:`,
+        error instanceof Error ? error.message : error,
+      );
+      continue;
+    }
+    if (typeof session.prepareMcpForRun === "function") {
+      try {
+        await session.prepareMcpForRun(AbortSignal.timeout(15_000));
+      } catch {
+        // Before-agent-start still connects MCP servers; do not lose the resume.
+      }
+    }
+    if (!session.isAlive() || session.isRunning()) continue;
+    const content = buildRestartMessage(reason);
+    try {
+      const completion = sendRestartMessage(session, content);
+      void completion.catch((error) => {
+        log.error(
+          `[pi-web] auto-resume failed for ${record.sessionId}:`,
+          error instanceof Error ? error.message : error,
+        );
+      });
+      resumed += 1;
+    } catch (error) {
+      log.error(
+        `[pi-web] auto-resume failed for ${record.sessionId}:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+  clearRestartState(agentDir);
+  return resumed;
+}
+
+export function getRecoveryJournalPath(sessionId: string, agentDir = getAgentDir()): string {
+  return getActiveRunPath(sessionId, agentDir);
+}
