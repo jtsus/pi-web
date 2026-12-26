@@ -7,7 +7,15 @@ import {
   resumeInterruptedSubagent,
   startRpcSession,
 } from "./rpc-manager";
-import { readSubagentRunFromSessionFile } from "./session-reader";
+import { listAllSessions, readSubagentRunFromSessionFile } from "./session-reader";
+import {
+  buildBackgroundTaskNotification,
+  finalizeInterruptedBackgroundTask,
+  listStaleBackgroundTasks,
+  writeBackgroundTaskMetadata,
+  type BackgroundTaskMetadata,
+  type RecoverableBackgroundTask,
+} from "./background-task-recovery";
 import type { SubagentRunInfo } from "./subagents";
 import {
   getActiveRunPath,
@@ -89,6 +97,13 @@ export interface RecoveryDependencies {
     prompt: string,
   ) => Promise<{ completion: Promise<SubagentRunInfo> } | void>;
   notifySubagentParent?: (run: SubagentRunInfo) => Promise<void>;
+  listBackgroundTasks?: () => Promise<RecoverableBackgroundTask[]>;
+  writeBackgroundTask?: (path: string, metadata: BackgroundTaskMetadata) => void | Promise<void>;
+  sendBackgroundTaskMessage?: (
+    session: NonNullable<ReturnType<typeof getRpcSession>>,
+    message: { customType: string; content: string; display: boolean; details?: unknown },
+    options: { deliverAs: "steer" | "followUp"; triggerTurn: boolean },
+  ) => Promise<unknown>;
 }
 
 /**
@@ -120,6 +135,14 @@ export async function recoverInterruptedSessions(
       content,
       display: true,
     }, { triggerTurn: true });
+  });
+  const listBackgroundTasks = dependencies.listBackgroundTasks ?? (async () => {
+    const sessions = await listAllSessions();
+    return listStaleBackgroundTasks(sessions.map(({ id, path, cwd }) => ({ id, path, cwd })));
+  });
+  const writeBackgroundTask = dependencies.writeBackgroundTask ?? writeBackgroundTaskMetadata;
+  const sendBackgroundTaskMessage = dependencies.sendBackgroundTaskMessage ?? (async (session, message, options) => {
+    await session.inner.sendCustomMessage(message, options);
   });
 
   let resumed = 0;
@@ -225,6 +248,103 @@ export async function recoverInterruptedSessions(
     }
   }
 
+  let recoveredTasks = 0;
+  let backgroundTasks: RecoverableBackgroundTask[] = [];
+  try {
+    backgroundTasks = await listBackgroundTasks();
+  } catch (error) {
+    log.warn(
+      "[pi-web] could not read interrupted background tasks:",
+      error instanceof Error ? error.message : error,
+    );
+  }
+  for (const task of backgroundTasks) {
+    const wasRunning = task.metadata.status === "running";
+    const metadata = wasRunning
+      ? finalizeInterruptedBackgroundTask(task.metadata, reason)
+      : task.metadata;
+    const shouldNotify = metadata.notifyOnCompletion !== false
+      && (wasRunning || metadata.notified !== true);
+
+    if (!shouldNotify) {
+      if (metadata.notified !== true) {
+        try {
+          await writeBackgroundTask(task.metadataPath, { ...metadata, notified: true });
+        } catch (error) {
+          log.warn(
+            `[pi-web] could not mark background task ${metadata.id} notified:`,
+            error instanceof Error ? error.message : error,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (wasRunning) {
+      try {
+        await writeBackgroundTask(task.metadataPath, metadata);
+      } catch (error) {
+        log.warn(
+          `[pi-web] could not record interrupted background task ${metadata.id}:`,
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+
+    let session: ReturnType<typeof getSession>;
+    try {
+      session = getSession(task.owner.id);
+      if (!session || !session.isAlive()) {
+        const started = await startSession(task.owner.id, task.owner.path, task.owner.cwd);
+        session = started.session;
+      }
+    } catch (error) {
+      log.error(
+        `[pi-web] could not reopen session ${task.owner.id} for background task ${metadata.id}:`,
+        error instanceof Error ? error.message : error,
+      );
+      continue;
+    }
+    if (!session || !session.isAlive()) continue;
+    try {
+      await session.waitUntilReady();
+    } catch (error) {
+      log.error(
+        `[pi-web] could not prepare session ${task.owner.id} for background task ${metadata.id}:`,
+        error instanceof Error ? error.message : error,
+      );
+      continue;
+    }
+    if (typeof session.prepareMcpForRun === "function") {
+      try {
+        await session.prepareMcpForRun(AbortSignal.timeout(15_000));
+      } catch {
+        // Sending the notification still lets the agent act on the durable result.
+      }
+    }
+    if (!session.isAlive()) continue;
+
+    const notification = buildBackgroundTaskNotification(metadata);
+    try {
+      await sendBackgroundTaskMessage(session, notification.message, notification.options);
+    } catch (error) {
+      log.error(
+        `[pi-web] could not deliver interrupted background task ${metadata.id} to ${task.owner.id}:`,
+        error instanceof Error ? error.message : error,
+      );
+      continue;
+    }
+    recoveredTasks += 1;
+    try {
+      await writeBackgroundTask(task.metadataPath, notification.message.details);
+    } catch (error) {
+      log.warn(
+        `[pi-web] could not mark background task ${metadata.id} notified:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
   // Deliver recovered subagent reports only after every parent restart message has been
   // dispatched, so a fast subagent cannot start its parent's turn before the pod-restart notice.
   for (const { sessionId, completion } of pendingSubagentNotifications) {
@@ -248,7 +368,7 @@ export async function recoverInterruptedSessions(
     );
   }
   clearRestartState(agentDir);
-  return resumed;
+  return resumed + recoveredTasks;
 }
 
 export function getRecoveryJournalPath(sessionId: string, agentDir = getAgentDir()): string {
