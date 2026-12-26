@@ -41,6 +41,7 @@ import {
   hasSubagentResourceSnapshot,
   readSubagentRun,
   readSubagentSessionResources,
+  type SubagentRunInfo,
   subagentExtensionLoaderOptions,
   subagentToolOptions,
   SUBAGENT_CONTROL_TOOL_NAMES,
@@ -524,9 +525,6 @@ export class AgentSessionWrapper {
   }
 
   private recordActiveRunForJournal(): void {
-    // Subagent runs are tracked by their parent and should not each get a
-    // restart prompt; their session is resumed through the main run instead.
-    if (this.suppressCompletionNotifications) return;
     try {
       const sessionFile = this.sessionFile;
       const cwd = this.cwd;
@@ -542,7 +540,6 @@ export class AgentSessionWrapper {
   }
 
   private clearActiveRunForJournal(): void {
-    if (this.suppressCompletionNotifications) return;
     if (!this.activeRunRecorded) return;
     this.activeRunRecorded = false;
     try {
@@ -2280,6 +2277,14 @@ export function steerSubagent(sessionId: string, message: string) {
 
 export function abortSubagent(sessionId: string) {
   return SUBAGENT_CONTROLLER.abort(sessionId);
+}
+
+export function resumeInterruptedSubagent(sessionId: string, prompt: string) {
+  return SUBAGENT_CONTROLLER.resumeInterrupted(sessionId, prompt);
+}
+
+export function notifySubagentParent(run: SubagentRunInfo) {
+  return SUBAGENT_CONTROLLER.extensionRuntime.notifyParent(run);
 }
 
 function getLocks(): Map<string, Promise<{ session: AgentSessionWrapper; realSessionId: string }>> {

@@ -154,6 +154,11 @@ function readSessionRelationEntries(filePath: string): SessionEntry[] {
   ];
 }
 
+/** The subagent run a session file records, read from bounded head/tail slices. */
+export function readSubagentRunFromSessionFile(sessionPath: string, sessionId: string) {
+  return readSubagentRun(readSessionRelationEntries(sessionPath), sessionId, sessionPath);
+}
+
 export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
   const uniqueCwds = [...new Set(sessions.map((s) => s.cwd).filter(Boolean))];
   const projectByCwd = new Map<string, ProjectInfo>();
@@ -208,7 +213,7 @@ function resolveScannedSessionRelation(
   const cached = scannedSubagentRuns.get(scanned);
   if (cached !== undefined) return { originSessionId, subagent: cached };
   try {
-    const subagent = readSubagentRun(readSessionRelationEntries(scanned.path), scanned.id, scanned.path);
+    const subagent = readSubagentRunFromSessionFile(scanned.path, scanned.id);
     scannedSubagentRuns.set(scanned, subagent);
     return { originSessionId, subagent };
   } catch {

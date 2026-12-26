@@ -1,7 +1,14 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
-import { getRpcSession, startRpcSession } from "./rpc-manager";
+import {
+  getRpcSession,
+  notifySubagentParent as notifySubagentParentResult,
+  resumeInterruptedSubagent,
+  startRpcSession,
+} from "./rpc-manager";
+import { readSubagentRunFromSessionFile } from "./session-reader";
+import type { SubagentRunInfo } from "./subagents";
 import {
   getActiveRunPath,
   isActiveRunOwnerAlive,
@@ -76,6 +83,12 @@ export interface RecoveryDependencies {
     content: string,
   ) => Promise<unknown>;
   sessionFileExists?: (path: string) => boolean;
+  readSubagent?: (record: ActiveRunRecord) => SubagentRunInfo | null;
+  resumeSubagent?: (
+    run: SubagentRunInfo,
+    prompt: string,
+  ) => Promise<{ completion: Promise<SubagentRunInfo> } | void>;
+  notifySubagentParent?: (run: SubagentRunInfo) => Promise<void>;
 }
 
 /**
@@ -96,6 +109,11 @@ export async function recoverInterruptedSessions(
   const getSession = dependencies.getSession ?? getRpcSession;
   const startSession = dependencies.startSession ?? startRpcSession;
   const sessionFileExists = dependencies.sessionFileExists ?? existsSync;
+  const readSubagent = dependencies.readSubagent ?? ((record: ActiveRunRecord) =>
+    readSubagentRunFromSessionFile(record.sessionFile, record.sessionId));
+  const resumeSubagent = dependencies.resumeSubagent ?? (async (run: SubagentRunInfo, prompt: string) =>
+    resumeInterruptedSubagent(run.sessionId, prompt));
+  const notifySubagentParent = dependencies.notifySubagentParent ?? notifySubagentParentResult;
   const sendRestartMessage = dependencies.sendRestartMessage ?? (async (session, content) => {
     await session.inner.sendCustomMessage({
       customType: POD_RESTART_CUSTOM_TYPE,
@@ -113,6 +131,7 @@ export async function recoverInterruptedSessions(
     return 0;
   }
 
+  const candidates: { record: ActiveRunRecord; subagent: SubagentRunInfo | null }[] = [];
   for (const { record } of runs) {
     if (isOwnerAlive(record)) continue;
     removeRun(record.sessionId);
@@ -120,6 +139,40 @@ export async function recoverInterruptedSessions(
       log.warn(`[pi-web] not resuming ${record.sessionId}: its session file is gone`);
       continue;
     }
+    let subagent: SubagentRunInfo | null = null;
+    try {
+      subagent = readSubagent(record);
+    } catch (error) {
+      log.warn(
+        `[pi-web] could not check ${record.sessionId} for subagent metadata:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+    if (subagent && (subagent.status === "completed" || subagent.status === "failed" || subagent.status === "aborted")) {
+      continue;
+    }
+    candidates.push({ record, subagent });
+  }
+
+  const pendingSubagentNotifications: { sessionId: string; completion: Promise<SubagentRunInfo> }[] = [];
+  for (const { record, subagent } of candidates) {
+    if (!subagent) continue;
+    try {
+      const execution = await resumeSubagent(subagent, buildRestartMessage(reason));
+      if (execution) {
+        pendingSubagentNotifications.push({ sessionId: subagent.sessionId, completion: execution.completion });
+      }
+      resumed += 1;
+    } catch (error) {
+      log.error(
+        `[pi-web] could not resume interrupted subagent ${record.sessionId}:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
+  for (const { record, subagent } of candidates) {
+    if (subagent) continue;
     let session: ReturnType<typeof getSession>;
     try {
       session = getSession(record.sessionId);
@@ -170,6 +223,29 @@ export async function recoverInterruptedSessions(
         error instanceof Error ? error.message : error,
       );
     }
+  }
+
+  // Deliver recovered subagent reports only after every parent restart message has been
+  // dispatched, so a fast subagent cannot start its parent's turn before the pod-restart notice.
+  for (const { sessionId, completion } of pendingSubagentNotifications) {
+    void completion.then(
+      async (run) => {
+        try {
+          await notifySubagentParent(run);
+        } catch (error) {
+          log.error(
+            `[pi-web] could not deliver recovered subagent ${sessionId} result:`,
+            error instanceof Error ? error.message : error,
+          );
+        }
+      },
+      (error) => {
+        log.error(
+          `[pi-web] recovered subagent ${sessionId} failed:`,
+          error instanceof Error ? error.message : error,
+        );
+      },
+    );
   }
   clearRestartState(agentDir);
   return resumed;

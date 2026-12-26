@@ -77,6 +77,7 @@ export interface SubagentController {
   get(sessionId: string): Promise<SubagentRunInfo | null>;
   steer(sessionId: string, message: string): Promise<void>;
   abort(sessionId: string): Promise<void>;
+  resumeInterrupted(sessionId: string, prompt: string): Promise<SubagentExecution>;
 }
 
 type StoredSubagentExecution = {
@@ -711,20 +712,22 @@ export function createSubagentController(
     }
   }
 
-  async function resume(request: ResumeSubagentRequest): Promise<SubagentExecution> {
-    const enabled = dependencies.isBuiltInSubagentsEnabled ?? isBuiltInSubagentsEnabled;
-    if (!enabled()) throw new Error("Pi Web built-in sub-agents are disabled");
-    const parentSessionId = request.parentContext.sessionManager.getSessionId();
-    const existing = await get(request.sessionId);
-    if (!existing) throw new Error(`Subagent not found: ${request.sessionId}`);
-    if (existing.parentSessionId !== parentSessionId) throw new Error("Subagent does not belong to this parent session");
-    if (existing.status === "running" || existing.status === "queued") throw new Error("Subagent is already running");
-    const parent = dependencies.getSession(parentSessionId);
-    if (!parent?.isAlive()) throw new Error("Parent session is no longer available");
-    const sessionPath = existing.sessionPath || await dependencies.resolveSessionPath(request.sessionId);
-    if (!sessionPath) throw new Error(`Subagent session file not found: ${request.sessionId}`);
-    let wrapper = dependencies.getSession(request.sessionId);
-    if (!wrapper?.isAlive()) wrapper = await dependencies.reopenSession(request.sessionId, sessionPath);
+  async function launchResume(options: {
+    existing: SubagentRunInfo;
+    parentSessionId: string;
+    parentToolCallId: string;
+    task: string;
+    prompt: string;
+    description: string;
+    runInBackground: boolean;
+    signal?: AbortSignal;
+    onUpdate?: (run: SubagentRunInfo) => void;
+  }): Promise<SubagentExecution> {
+    const sessionId = options.existing.sessionId;
+    const sessionPath = options.existing.sessionPath || await dependencies.resolveSessionPath(sessionId);
+    if (!sessionPath) throw new Error(`Subagent session file not found: ${sessionId}`);
+    let wrapper = dependencies.getSession(sessionId);
+    if (!wrapper?.isAlive()) wrapper = await dependencies.reopenSession(sessionId, sessionPath);
     if (!wrapper.isAlive()) throw new Error("Subagent session is no longer available");
     if (wrapper.isRunning()) throw new Error("Subagent is already running");
     // The run prompts the SDK session directly, past the wrapper's `send()`, so refuse here as
@@ -733,13 +736,12 @@ export function createSubagentController(
     // The error reaches the model, so it also says what to do instead.
     if (!existsSync(wrapper.cwd)) throw new Error(`Directory does not exist: ${wrapper.cwd}. Start a new subagent instead.`);
 
-    const runInBackground = request.runInBackground ?? existing.runInBackground;
     const initialRun: SubagentRunInfo = {
-      ...existing,
-      parentToolCallId: request.parentToolCallId,
-      task: request.task,
-      description: request.description.trim() || existing.description,
-      runInBackground,
+      ...options.existing,
+      parentToolCallId: options.parentToolCallId,
+      task: options.task,
+      description: options.description.trim() || options.existing.description,
+      runInBackground: options.runInBackground,
       status: "queued",
       completedAt: undefined,
       result: undefined,
@@ -753,8 +755,8 @@ export function createSubagentController(
     let resolveCompletion!: (run: SubagentRunInfo) => void;
     const completion = new Promise<SubagentRunInfo>((resolve) => { resolveCompletion = resolve; });
     const stored: StoredSubagentExecution = { run: initialRun, completion, abortRequested: false };
-    getSubagentRuns().set(request.sessionId, stored);
-    request.onUpdate?.(initialRun);
+    getSubagentRuns().set(sessionId, stored);
+    options.onUpdate?.(initialRun);
     dependencies.invalidateSessionList();
     const handleParentAbort = () => {
       stored.abortRequested = true;
@@ -762,23 +764,23 @@ export function createSubagentController(
       else if (stored.mcpWait) stored.mcpWait.abort();
       else void wrapper!.inner.abort();
     };
-    if (!runInBackground) request.signal?.addEventListener("abort", handleParentAbort, { once: true });
+    if (!options.runInBackground) options.signal?.addEventListener("abort", handleParentAbort, { once: true });
 
     const execute = async (): Promise<SubagentRunInfo> => {
       if (stored.abortRequested) {
         const result = recordResult(manager, { ...initialRun, status: "aborted", completedAt: new Date().toISOString() });
         stored.run = result;
-        getSubagentRuns().delete(request.sessionId);
+        getSubagentRuns().delete(sessionId);
         resolveCompletion(result);
         return result;
       }
       stored.run = { ...stored.run, status: "running" };
       manager.appendCustomEntry(SUBAGENT_STATUS_TYPE, { version: 1, status: "running" });
-      request.onUpdate?.(stored.run);
+      options.onUpdate?.(stored.run);
       let result: SubagentRunInfo;
       try {
         await prepareChildMcp(wrapper, stored);
-        await wrapper!.inner.prompt(request.task, { source: "rpc" });
+        await wrapper!.inner.prompt(options.prompt, { source: "rpc" });
         const text = wrapper!.inner.getLastAssistantText()?.trim();
         const stop = stored.abortRequested ? undefined : lastAssistantStop(manager);
         const aborted = stored.abortRequested || stop?.aborted === true;
@@ -793,17 +795,17 @@ export function createSubagentController(
       } catch (error) {
         result = {
           ...initialRun,
-          status: stored.abortRequested || request.signal?.aborted ? "aborted" : "failed",
+          status: stored.abortRequested || options.signal?.aborted ? "aborted" : "failed",
           completedAt: new Date().toISOString(),
-          ...(!stored.abortRequested && !request.signal?.aborted ? { error: error instanceof Error ? error.message : String(error) } : {}),
+          ...(!stored.abortRequested && !options.signal?.aborted ? { error: error instanceof Error ? error.message : String(error) } : {}),
         };
       } finally {
-        request.signal?.removeEventListener("abort", handleParentAbort);
+        options.signal?.removeEventListener("abort", handleParentAbort);
       }
       result = recordResult(manager, result);
       stored.run = result;
-      request.onUpdate?.(result);
-      getSubagentRuns().delete(request.sessionId);
+      options.onUpdate?.(result);
+      getSubagentRuns().delete(sessionId);
       dependencies.invalidateSessionList();
       return result;
     };
@@ -811,20 +813,69 @@ export function createSubagentController(
       if (stored.run.status !== "queued") return;
       const result = recordResult(manager, { ...initialRun, status: "aborted", completedAt: new Date().toISOString() });
       stored.run = result;
-      request.onUpdate?.(result);
-      getSubagentRuns().delete(request.sessionId);
+      options.onUpdate?.(result);
+      getSubagentRuns().delete(sessionId);
       dependencies.invalidateSessionList();
       resolveCompletion(result);
     };
-    const queued = getSubagentQueue().enqueue(parentSessionId, readSubagentSettings().maxConcurrent, execute, (state) => {
+    const queued = getSubagentQueue().enqueue(options.parentSessionId, readSubagentSettings().maxConcurrent, execute, (state) => {
       if (state === "queued") manager.appendCustomEntry(SUBAGENT_STATUS_TYPE, { version: 1, status: "queued" });
       stored.run = { ...stored.run, status: state };
-      request.onUpdate?.(stored.run);
+      options.onUpdate?.(stored.run);
       dependencies.invalidateSessionList();
     }, finishQueuedAbort);
     stored.cancelQueued = queued.cancel;
     void queued.promise.then(resolveCompletion, (error) => resolveCompletion({ ...initialRun, status: "failed", completedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) }));
     return { run: stored.run, completion };
+  }
+
+  async function resume(request: ResumeSubagentRequest): Promise<SubagentExecution> {
+    const enabled = dependencies.isBuiltInSubagentsEnabled ?? isBuiltInSubagentsEnabled;
+    if (!enabled()) throw new Error("Pi Web built-in sub-agents are disabled");
+    const parentSessionId = request.parentContext.sessionManager.getSessionId();
+    const existing = await get(request.sessionId);
+    if (!existing) throw new Error(`Subagent not found: ${request.sessionId}`);
+    if (existing.parentSessionId !== parentSessionId) throw new Error("Subagent does not belong to this parent session");
+    if (existing.status === "running" || existing.status === "queued") throw new Error("Subagent is already running");
+    const parent = dependencies.getSession(parentSessionId);
+    if (!parent?.isAlive()) throw new Error("Parent session is no longer available");
+    return launchResume({
+      existing,
+      parentSessionId,
+      parentToolCallId: request.parentToolCallId,
+      task: request.task,
+      prompt: request.task,
+      description: request.description,
+      runInBackground: request.runInBackground ?? existing.runInBackground,
+      signal: request.signal,
+      onUpdate: request.onUpdate,
+    });
+  }
+
+  async function resumeInterrupted(sessionId: string, prompt: string): Promise<SubagentExecution> {
+    const enabled = dependencies.isBuiltInSubagentsEnabled ?? isBuiltInSubagentsEnabled;
+    if (!enabled()) throw new Error("Pi Web built-in sub-agents are disabled");
+    const existing = await get(sessionId);
+    if (!existing) throw new Error(`Subagent not found: ${sessionId}`);
+    if (existing.status === "running" || existing.status === "queued") throw new Error("Subagent is already running");
+    if (existing.status !== "interrupted") throw new Error(`Subagent is not interrupted: ${sessionId}`);
+    let parent = dependencies.getSession(existing.parentSessionId);
+    if (!parent?.isAlive()) {
+      const parentSessionFile = await dependencies.resolveSessionPath(existing.parentSessionId);
+      if (!parentSessionFile) throw new Error(`Parent session not found: ${existing.parentSessionId}`);
+      parent = await dependencies.reopenSession(existing.parentSessionId, parentSessionFile);
+    }
+    if (!parent.isAlive()) throw new Error("Parent session is no longer available");
+    await parent.waitUntilReady();
+    return launchResume({
+      existing,
+      parentSessionId: existing.parentSessionId,
+      parentToolCallId: existing.parentToolCallId,
+      task: existing.task,
+      prompt,
+      description: existing.description,
+      runInBackground: existing.runInBackground,
+    });
   }
 
   async function get(sessionId: string): Promise<SubagentRunInfo | null> {
@@ -916,5 +967,6 @@ export function createSubagentController(
     get,
     steer,
     abort,
+    resumeInterrupted,
   };
 }
