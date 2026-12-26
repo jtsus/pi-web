@@ -263,8 +263,11 @@ export async function recoverInterruptedSessions(
     const metadata = wasRunning
       ? finalizeInterruptedBackgroundTask(task.metadata, reason)
       : task.metadata;
-    const shouldNotify = metadata.notifyOnCompletion !== false
-      && (wasRunning || metadata.notified !== true);
+    // A terminal snapshot left with notified=false is historical: its process
+    // already ended and re-waking the session on a later boot replays old work.
+    // Repair the flag silently; only tasks still running when the pod died
+    // represent work interrupted by this restart.
+    const shouldNotify = wasRunning && metadata.notifyOnCompletion !== false;
 
     if (!shouldNotify) {
       if (metadata.notified !== true) {
