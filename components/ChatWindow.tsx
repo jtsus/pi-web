@@ -491,10 +491,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const [visibleCount, setVisibleCount] = useState(VISIBLE_PAGE_SIZE);
   // State, not a ref: the sentinel can appear with nothing else changing (a
   // finished turn regrouped into more rows), and must get an observer then.
-  const [sentinel, setSentinel] = useState<HTMLDivElement | null>(null);
+  const [sentinel, setSentinel] = useState<HTMLButtonElement | null>(null);
   const messageContentRef = useRef<HTMLDivElement | null>(null);
   const prevScrollDistanceRef = useRef<number | null>(null);
   const loadingOlderRef = useRef(false);
+  const autoLoadArmedRef = useRef(false);
   const restoreStartedRef = useRef(false);
   const pendingScrollRestoreRef = useRef(pendingScrollRestore);
   pendingScrollRestoreRef.current = pendingScrollRestore;
@@ -522,6 +523,30 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     // A reloaded history can come back to a cursor asked for before.
     if (historyCursor !== requestedCursorRef.current) requestedCursorRef.current = null;
   }, [historyCursor]);
+
+  const loadEarlierPage = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container || loadingOlderRef.current) return;
+    if (!hasEarlierMessages) {
+      // Everything is loaded, yet the sentinel shows: the messages render as
+      // more rows than the window holds (an answer and its thinking are
+      // two), so widen the window.
+      prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
+      setVisibleCount((current) => getNextVisibleCount(current));
+      return;
+    }
+    const oldestId = historyCursor;
+    // Its page already landed; the next cursor has not rendered yet.
+    if (!oldestId || oldestId === requestedCursorRef.current) return;
+    const sid = session?.id ?? sessionIdRef.current;
+    if (!sid) return;
+    loadingOlderRef.current = true;
+    autoLoadArmedRef.current = false;
+    prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
+    void loadOlderPage(sid, oldestId).finally(() => {
+      loadingOlderRef.current = false;
+    });
+  }, [hasEarlierMessages, historyCursor, loadOlderPage, scrollContainerRef, session, sessionIdRef]);
 
   useLayoutEffect(() => {
     const sessionId = session?.id;
@@ -668,43 +693,42 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     onSearchTargetHandled?.(pendingSearchScroll);
   }, [pendingSearchScroll, searchTarget, searchMessage, scrollContainerRef, scrollToMessage, onSearchTargetHandled]);
 
-  // IntersectionObserver on the sentinel div at the top of the message list.
-  // When it becomes visible, load the next page of older messages.
+  // IntersectionObserver on the sentinel button at the top of the message list.
+  // A page can collapse into a single process group shorter than the viewport,
+  // leaving the sentinel visible on mount; without a user scroll up (or a
+  // click), observer reports must not page a whole branch in automatically.
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!sentinel || !container) return;
+    let sentinelVisible = false;
+    const loadIfReady = () => {
+      if (!sentinelVisible || loadingOlderRef.current) return;
+      if (hasEarlierMessages) {
+        if (!autoLoadArmedRef.current || container.scrollHeight <= container.clientHeight) return;
+        autoLoadArmedRef.current = false;
+      }
+      loadEarlierPage();
+    };
     const observer = new IntersectionObserver(
       (entries) => {
-        if (!entries[0]?.isIntersecting) return;
-        // Skip while a page is already loading.
-        if (loadingOlderRef.current) return;
-        if (!hasEarlierMessages) {
-          // Everything is loaded, yet the sentinel shows: the messages render as
-          // more rows than the window holds (an answer and its thinking are
-          // two), so widen the window. The observer is renewed with it, in case
-          // the sentinel stays in view.
-          prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-          setVisibleCount((current) => getNextVisibleCount(current));
-          return;
-        }
-        // Fetch the previous page from the server and prepend it (loadContext
-        // handles prepend + scroll anchoring).
-        const oldestId = historyCursor;
-        // Its page already landed; the next cursor has not rendered yet.
-        if (!oldestId || oldestId === requestedCursorRef.current) return;
-        const sid = session?.id ?? sessionIdRef.current;
-        if (!sid) return;
-        loadingOlderRef.current = true;
-        prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-        void loadOlderPage(sid, oldestId).finally(() => {
-          loadingOlderRef.current = false;
-        });
+        sentinelVisible = Boolean(entries[0]?.isIntersecting);
+        if (sentinelVisible) loadIfReady();
       },
       { root: container, threshold: 0 }
     );
     observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [sentinel, visibleCount, historyCursor, hasEarlierMessages, session, loadOlderPage, sessionIdRef, scrollContainerRef]);
+    let lastScrollTop = container.scrollTop;
+    const handleScroll = () => {
+      if (container.scrollTop < lastScrollTop) autoLoadArmedRef.current = true;
+      lastScrollTop = container.scrollTop;
+      loadIfReady();
+    };
+    container.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      container.removeEventListener("scroll", handleScroll);
+    };
+  }, [sentinel, visibleCount, historyCursor, hasEarlierMessages, loadEarlierPage, scrollContainerRef]);
 
   // Keep the rendered window at least as large as what's loaded, so prepended
   // (older) pages stay visible instead of being sliced off the top.
@@ -1326,9 +1350,14 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
               return (
                 <>
                   {hasMore && (
-                     <div ref={setSentinel} className="py-3 text-center text-xs text-text-muted">
-                       {t("chat.loadEarlier")}
-                    </div>
+                    <button
+                      type="button"
+                      ref={setSentinel}
+                      onClick={loadEarlierPage}
+                      className="w-full cursor-pointer py-3 text-center text-xs text-text-muted"
+                    >
+                      {t("chat.loadEarlier")}
+                    </button>
                   )}
                   {rendered.slice(startIndex)}
                 </>

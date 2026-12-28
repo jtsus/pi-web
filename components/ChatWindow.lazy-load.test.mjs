@@ -19,16 +19,27 @@ assert.ok(effect, "missing the sentinel observer effect");
 const [body] = effect.arguments;
 const script = compile(body);
 const loadOlderPage = compile(hook("useCallback", "requestedCursorRef.current = before").arguments[0]);
+const loadEarlierPage = compile(hook("useCallback", "autoLoadArmedRef.current = false").arguments[0]);
 const forgetCursor = compile(hook("useEffect", "requestedCursorRef.current = null").arguments[0]);
 
-// Mounts the observer effect with the given history state; `reachTop()` is the
-// sentinel coming into view, `render(cursor)` the next cursor rendering.
-function mount({ hasEarlierMessages, landed = true }) {
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+// Mounts the observer effect with the given history state; `reachTop()` is a
+// scroll up with the sentinel coming into view, `reachVisible()` an observer
+// report with no user scroll, and `render(cursor)` the next cursor rendering.
+function mount({ hasEarlierMessages, landed = true, scrollHeight = 4000, clientHeight = 600 }) {
   const calls = { visibleCount: 50, loads: [] };
   let observed = null;
+  const scrollHandlers = new Set();
+  const container = {
+    scrollHeight, clientHeight, scrollTop: 0,
+    addEventListener(type, handler) { if (type === "scroll") scrollHandlers.add(handler); },
+    removeEventListener(type, handler) { if (type === "scroll") scrollHandlers.delete(handler); },
+  };
   const context = createContext({
-    sentinel: {}, scrollContainerRef: { current: { scrollHeight: 4000, scrollTop: 0 } },
-    loadingOlderRef: { current: false }, prevScrollDistanceRef: { current: null }, requestedCursorRef: { current: null },
+    sentinel: {}, scrollContainerRef: { current: container },
+    loadingOlderRef: { current: false }, autoLoadArmedRef: { current: false },
+    prevScrollDistanceRef: { current: null }, requestedCursorRef: { current: null },
     hasEarlierMessages, historyCursor: "older", session: { id: "a" }, sessionIdRef: { current: "a" }, activeLeafId: "leaf",
     captureScrollDistance, getNextVisibleCount,
     setVisibleCount: (update) => { calls.visibleCount = update(calls.visibleCount); },
@@ -36,14 +47,31 @@ function mount({ hasEarlierMessages, landed = true }) {
     IntersectionObserver: class { constructor(callback) { observed = callback; } observe() {} disconnect() {} },
   });
   context.loadOlderPage = loadOlderPage.runInContext(context);
-  const run = () => script.runInContext(context)();
+  context.loadEarlierPage = loadEarlierPage.runInContext(context);
+  let cleanup = () => {};
+  const run = () => {
+    cleanup();
+    cleanup = script.runInContext(context)() || (() => {});
+  };
   run();
+  const scrollUp = () => {
+    container.scrollTop = Math.max(container.scrollTop, 100);
+    for (const handler of scrollHandlers) handler();
+    container.scrollTop = 0;
+    for (const handler of scrollHandlers) handler();
+  };
   return {
     calls,
     context,
-    reachTop: async () => {
+    container,
+    reachVisible: async () => {
       observed([{ isIntersecting: true }]);
-      await new Promise((resolve) => setImmediate(resolve));
+      await tick();
+    },
+    reachTop: async () => {
+      scrollUp();
+      observed([{ isIntersecting: true }]);
+      await tick();
     },
     render: (cursor) => {
       context.historyCursor = cursor;
@@ -69,6 +97,33 @@ test("with older history on the server, reaching the top fetches the previous pa
   const { visibleCount, loads } = await reachTop({ hasEarlierMessages: true });
   assert.equal(visibleCount, 50);
   assert.deepEqual(loads.map((args) => [...args]), [["a", "leaf", "older", undefined]]);
+});
+
+test("a sentinel visible on mount does not fetch a page until the user scrolls up", async () => {
+  const chat = mount({ hasEarlierMessages: true });
+  await chat.reachVisible();
+  assert.deepEqual(cursors(chat.calls), []);
+  await chat.reachTop();
+  assert.deepEqual(cursors(chat.calls), ["older"]);
+});
+
+test("a landed page that leaves the sentinel visible waits for another user action", async () => {
+  const chat = mount({ hasEarlierMessages: true });
+  await chat.reachTop();
+  chat.render("oldest");
+  await chat.reachVisible();
+  assert.deepEqual(cursors(chat.calls), ["older"]);
+  await chat.reachTop();
+  assert.deepEqual(cursors(chat.calls), ["older", "oldest"]);
+});
+
+test("a page without vertical overflow waits for a click instead of auto-loading", async () => {
+  const chat = mount({ hasEarlierMessages: true, scrollHeight: 600 });
+  await chat.reachTop();
+  assert.deepEqual(cursors(chat.calls), []);
+  chat.context.loadEarlierPage();
+  await tick();
+  assert.deepEqual(cursors(chat.calls), ["older"]);
 });
 
 test("a report before the next cursor renders does not fetch the landed page again", async () => {
