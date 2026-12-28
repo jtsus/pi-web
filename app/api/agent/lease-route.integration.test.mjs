@@ -10,10 +10,9 @@ const jiti = createJiti(import.meta.url, {
   interopDefault: true,
 });
 
-// A page holds its selected session's lease whether or not it holds the event
-// stream, and the reply says what is under way there: a hidden page lets go of
-// an idle stream and opens it again on activity (#1283).
-test("a lease keeps the session alive and reports what is under way, without starting a wrapper", async (t) => {
+// The old lease endpoint is only an activity probe: a hidden page can release
+// its idle stream and reopen on activity without pinning an idle runtime.
+test("the lease probe neither starts nor holds a runtime", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pi-web-agent-lease-"));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -51,7 +50,7 @@ test("a lease keeps the session alive and reports what is under way, without sta
   const idle = await lease(id, "page-1");
   assert.equal(idle.status, 200);
   assert.deepEqual(idle.body, { success: true, running: false, awaitingInput: false, subagentsActive: false });
-  assert.equal(hasActiveSessionLivenessProvider({ sessionId: id }), true, "the idle wrapper is kept from being reaped");
+  assert.equal(hasActiveSessionLivenessProvider({ sessionId: id }), false, "no hold prevents idle eviction");
 
   const unknown = "00000000-0000-4000-8000-000000000000";
   const missing = await lease(unknown, "page-1");

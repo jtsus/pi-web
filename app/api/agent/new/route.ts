@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { existsSync } from "fs";
 import { randomUUID } from "crypto";
+import { isBoltPromptOutcomeUnknown } from "@/lib/bolt-rpc-process";
 import { allowFileRoot } from "@/lib/file-access";
 import { invalidateSessionListCache } from "@/lib/session-reader";
 import { startRpcSession } from "@/lib/rpc-manager";
@@ -22,6 +23,7 @@ function parseThinkingLevel(value: unknown): ThinkingLevel | undefined {
 export async function POST(req: Request) {
   let commandType: string | undefined;
   let promptAccepted = false;
+  let startedSessionId: string | undefined;
   try {
     const body = await req.json() as { cwd?: string; [key: string]: unknown };
     const { cwd, ...command } = body;
@@ -61,6 +63,8 @@ export async function POST(req: Request) {
       ...(explicitThinkingLevel ? { thinkingLevel: explicitThinkingLevel } : {}),
     });
 
+    startedSessionId = realSessionId;
+
     // Keep the files-route allowed-roots cache (see app/api/files/[...path]/route.ts)
     // in sync so the new cwd is immediately readable via /api/files. Without this,
     // a file request under a brand-new cwd would 403 for up to the cache TTL.
@@ -97,9 +101,10 @@ export async function POST(req: Request) {
       thinkingLevel: state.thinkingLevel,
     });
   } catch (error) {
+    const unknown = isBoltPromptOutcomeUnknown(error);
     return NextResponse.json({
       error: error instanceof Error ? error.message : String(error),
-      ...(commandType === "prompt" && !promptAccepted
+      ...(unknown ? { sessionId: startedSessionId } : commandType === "prompt" && !promptAccepted
         ? { code: "prompt_rejected", accepted: false }
         : {}),
     }, { status: 500 });

@@ -5,8 +5,8 @@ import { createJiti } from "jiti";
 
 // A page hidden for HIDDEN_PAGE_GRACE_MS lets go of the selected session's idle
 // event stream (#1283): over HTTP/1.1 every open stream holds one of the
-// browser's six connections per origin, shared by all tabs. The page's lease
-// request, renewed every 30 s either way, says what is under way in the session:
+// browser's six connections per origin, shared by all tabs. The activity probe
+// (old lease endpoint) says what is under way before release and while released:
 // a run, an extension dialog or a subagent left to finish keeps the stream, and
 // opens a released one again while the page is still hidden. The page's return
 // reopens it and shows what the server has under way.
@@ -15,8 +15,8 @@ const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: 
 const { renderHook } = await import(shimPath);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
 const { HIDDEN_PAGE_GRACE_MS } = await jiti.import("./usePageHidden.ts");
-// useAgentSession's SESSION_LEASE_RENEW_INTERVAL_MS.
-const SESSION_LEASE_RENEW_MS = 30_000;
+// useAgentSession's HIDDEN_SESSION_PROBE_INTERVAL_MS.
+const HIDDEN_SESSION_PROBE_MS = 30_000;
 const {
   canReleaseHiddenEventStream,
   SESSION_LEASE_TIMEOUT_MS,
@@ -68,7 +68,6 @@ async function setup() {
     if (url.startsWith("/api/sessions/s1?")) {
       return json({ filePath: "/s1.jsonl", leafId: null, tree: [], treeFormat: "summary", context: { messages: [], entryIds: [], oldestEntryId: null, hasMore: false } });
     }
-    if (url === "/api/sessions/s1/state") return json({ running: true, state: server.state });
     if (url.startsWith("/api/agent/s1/lease?holder=")) {
       if (server.answer === "never") {
         return new Promise((_resolve, reject) => {
@@ -91,7 +90,7 @@ async function setup() {
   await settle();
   hook.flush();
   const open = () => sources.filter((source) => source.readyState !== 2);
-  // Lease requests since hiding: the renewal tick and the release check share one.
+  // Activity probes since hiding.
   let mark = 0;
   const hide = () => { mark = requests.length; setVisibility("hidden"); };
   const checks = () => requests.slice(mark).filter((url) => url.startsWith("/api/agent/s1/lease?holder=")).length;
@@ -137,25 +136,23 @@ test("a page hidden past the grace closes the idle stream and its return reopens
   }
 });
 
-test("the page holds the session's lease the whole time, with or without its stream", async () => {
+test("only a hidden page probes activity, before release and while its stream is released", async () => {
   const state = await setup();
   try {
-    const holds = () => state.requests.filter((url) => /^\/api\/agent\/s1\/lease\?holder=[\w-]+$/.test(url)).length;
-    assert.equal(holds(), 1, "taken as soon as the session is selected");
-    await connectIdle(state);
-    await state.tick(SESSION_LEASE_RENEW_MS);
-    assert.equal(holds(), 2);
+    await connectIdle(state, { runtimeAttached: false });
+    await state.tick(HIDDEN_SESSION_PROBE_MS);
+    assert.equal(state.checks(), 0, "a visible page never needs a probe");
 
     state.hide();
     await state.tick(HIDDEN_PAGE_GRACE_MS);
     assert.equal(state.open().length, 0);
-    const atRelease = holds();
-    for (let index = 0; index < 4; index++) await state.tick(SESSION_LEASE_RENEW_MS);
-    assert.equal(holds(), atRelease + 4, "renewed while the page stays away, so the idle wrapper is not reaped");
+    assert.equal(state.checks(), 1, "probe before letting go of the stream");
+    for (let index = 0; index < 4; index++) await state.tick(HIDDEN_SESSION_PROBE_MS);
+    assert.equal(state.checks(), 5, "a released page checks for new activity");
 
     setVisibility("visible");
-    await settle();
-    assert.equal(holds(), atRelease + 5, "coming back renews at once");
+    await state.tick(HIDDEN_SESSION_PROBE_MS);
+    assert.equal(state.checks(), 5, "reopen without probing on return");
     assert.equal(state.open().length, 1);
   } finally {
     await teardown(state);
@@ -247,6 +244,7 @@ test("a running session keeps its stream while hidden and lets go a grace after 
   const state = await setup();
   try {
     const source = state.open()[0];
+    state.server.state = { isStreaming: true };
     source.emit({ type: "connected", sessionId: "s1", isStreaming: true });
     await settle();
     state.hook.flush();
@@ -256,6 +254,7 @@ test("a running session keeps its stream while hidden and lets go a grace after 
     await state.tick(HIDDEN_PAGE_GRACE_MS * 2);
     assert.deepEqual(state.open(), [source], "the run's events still arrive");
 
+    state.server.state = { isStreaming: false };
     source.emit({ type: "agent_settled" });
     assert.equal(state.ends.length, 1, "the completion reaches the page through the stream");
     await settle();
@@ -294,8 +293,7 @@ test("the return shows a command, a ! command and a compaction the server has un
 
     state.server.state = { isStreaming: false, isPromptRunning: true, isBashRunning: true, isCompacting: true };
     setVisibility("visible");
-    await settle();
-    state.hook.flush();
+    await connectIdle(state);
     assert.equal(state.hook.result.agentRunning, true);
     assert.equal(state.hook.result.agentPhase?.kind, "running_command");
     assert.equal(state.hook.result.bashRunning, true);
@@ -330,21 +328,20 @@ test("a released page opens the stream again while hidden once a run starts ther
     state.hide();
     await state.tick(HIDDEN_PAGE_GRACE_MS);
     assert.equal(state.open().length, 0);
-    await state.tick(SESSION_LEASE_RENEW_MS);
+    await state.tick(HIDDEN_SESSION_PROBE_MS);
     assert.equal(state.open().length, 0, "an idle reply keeps it closed");
 
     // An extension timer, another tab or device starts a run in the session.
     state.server.busy = true;
     state.server.state = { isStreaming: true, isPromptRunning: true };
     const reads = state.reads();
-    await state.tick(SESSION_LEASE_RENEW_MS);
-    assert.equal(state.open().length, 1, "the next renewal sees the run and opens the stream");
+    await state.tick(HIDDEN_SESSION_PROBE_MS);
+    assert.equal(state.open().length, 1, "the next probe sees the run and opens the stream");
     assert.equal(state.reads(), reads + 1, "and reads what the page missed");
+    await connectIdle(state, { isStreaming: true });
     assert.equal(state.hook.result.agentRunning, true);
 
     const source = state.open()[0];
-    source.emit({ type: "connected", sessionId: "s1", isStreaming: true });
-    await settle();
     // A prompt run ends as the wrapper reports it to every stream: the agent
     // settles, then the prompt resolves.
     source.emit({ type: "agent_settled" });
@@ -371,7 +368,7 @@ test("a released page opens the stream again for an extension dialog, and lets g
     assert.equal(state.open().length, 0);
 
     state.server.awaitingInput = true;
-    await state.tick(SESSION_LEASE_RENEW_MS);
+    await state.tick(HIDDEN_SESSION_PROBE_MS);
     assert.equal(state.open().length, 1, "the dialog is replayed through the stream");
 
     // Answered on another device before this page saw it: nothing keeps the stream.

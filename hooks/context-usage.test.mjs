@@ -24,6 +24,8 @@ function setup() {
     sessionHookMountedRef: { current: true }, sessionIdRef: { current: "a" },
     promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 }, contextUsageAppliedIdRef: { current: 0 },
     agentRunningRef: { current: true }, sdkAgentActiveRef: { current: true }, rpcPromptPendingRef: { current: true },
+    runtimeAttachmentRef: { current: { attached: true } }, submittingPromptRef: { current: null },
+    liveEventVersionsRef: { current: { queue: 0, activity: 0 } },
     setContextUsage: (value) => writes.push(value),
     setLiveTotalActiveMs: (value) => activeWrites.push({ sessionId: value.sessionId, value: value.value }), agentStatusUrl,
     fetch: (url) => { const request = Promise.withResolvers(); requests.push({ ...request, url }); return request.promise; },
@@ -122,17 +124,11 @@ test("only completed assistant messages trigger an immediate usage read", () => 
   }
 });
 
-test("each event stream connection reads usage, since connecting resumes an idle-reaped session", () => {
-  const connected = nodes.find((node) => ts.isCaseClause(node) && node.expression.getText(source) === '"connected"');
-  const script = new Script(ts.transpileModule(`(() => { switch(event.type) { ${connected.getText(source)} } })()`, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText);
-  for (const [sid, isStreaming] of [["a", false], ["a", true], [null, false]]) {
-    const reads = [];
-    script.runInNewContext({
-      event: { type: "connected", sessionId: sid ?? "pending", isStreaming },
-      sessionIdRef: { current: sid }, sdkAgentActiveRef: { current: false }, agentRunningRef: { current: false },
-      dispatch() {}, cancelEventStreamGrace() {}, setAgentRunning() {}, setAgentPhase() {},
-      refreshContextUsage: (id) => reads.push(id),
-    });
-    assert.deepEqual(reads, sid ? [sid] : []);
-  }
+test("a status poll cannot restore usage from a detached runtime", async () => {
+  const state = setup();
+  const pending = state.context.reconcileAgentState("a");
+  state.context.runtimeAttachmentRef.current = { attached: false };
+  state.reply(0, usage(100));
+  await pending;
+  assert.deepEqual(state.writes, []);
 });

@@ -65,7 +65,12 @@ Environment:
   PI_WEB_PASSWORD            Enable browser password login and API Basic Auth
   PI_WEB_ALLOWED_HOSTS       Extra exact proxy/custom hostnames, comma-separated
   PI_WEB_SKIP_VERSION_CHECK  Set to 1 to disable Pi Web update checks
-  PI_WEB_IDLE_TIMEOUT_MS     Session idle timeout in ms (0 disables; default 600000)
+  PI_WEB_IDLE_TIMEOUT_MS     Session idle timeout in ms (0 disables the timer; default 600000)
+  PI_WEB_MAX_IDLE_SESSIONS    Number of saved idle runtimes to retain (default 8)
+  PI_WEB_IDLE_PRESSURE_PERCENT  Working set or heap threshold for reclaiming idle runtimes (default 80)
+  PI_WEB_SESSION_BACKEND     bolt opts into Pi-Bolt for a selected workspace (default SDK)
+  PI_WEB_BOLT_WORKSPACE      Absolute path of the workspace for Pi-Bolt sessions
+  PI_WEB_BOLT_BIN            Absolute path to a trusted binary (default pi-bolt on PATH)
   PI_WEB_SHUTDOWN_DEADLINE_MS  Shutdown wait for extensions in ms (default 5000)
 `;
 }

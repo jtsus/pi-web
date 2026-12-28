@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
-import { resolveSessionPath, openSessionManager, buildSessionContext } from "@/lib/session-reader";
-import { getRpcSession } from "@/lib/rpc-manager";
+import { buildIndexedSessionContext, buildSessionContext, resolveSessionPath } from "@/lib/session-reader";
+import { getRpcSession, getRpcSessionLeafIdOnDisk, getSdkRpcSession } from "@/lib/rpc-manager";
+import { withIndexedTranscript } from "@/lib/transcript-index";
 import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 import type { SessionEntry } from "@/lib/types";
 
@@ -21,32 +22,34 @@ export async function GET(
   const before = url.searchParams.get("before") ?? undefined;
 
   try {
-    const rpc = getRpcSession(id);
-    const liveRpc = rpc?.isAlive() ? rpc : undefined;
-    const filePath = liveRpc ? null : await resolveSessionPath(id);
-    if (!liveRpc && !filePath) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
-    }
-
-    const sm = liveRpc?.inner.sessionManager ?? openSessionManager(filePath!);
     // `before` is the oldest entry already on the client; fetch its ancestors
     // only (excludeLeaf) so prepending the page does not duplicate `before`.
-    const entries = sm.getEntries();
-    const transcriptNotices = readSessionTranscriptNotices({
-      entries: entries as unknown as SessionEntry[],
-      cwd: sm.getHeader()?.cwd ?? "",
-      leafId: leafId ?? sm.getLeafId(),
-      models: liveRpc?.inner.modelRuntime,
-    });
-    const context = attachTranscriptNotices(buildSessionContext(entries as never, before ?? leafId, {
-      deferThinking,
-      deferToolResultImages,
-      tail,
-      excludeLeaf: Boolean(before),
-      sessionId: id,
-    }), transcriptNotices);
+    const options = { deferThinking, deferToolResultImages, tail, excludeLeaf: Boolean(before), sessionId: id };
+    const sdk = getSdkRpcSession(id);
+    if (sdk?.isAlive()) {
+      const sm = sdk.inner.sessionManager;
+      const entries = sm.getEntries() as unknown as SessionEntry[];
+      const activeLeaf = leafId ?? sm.getLeafId();
+      const notices = readSessionTranscriptNotices({
+        entries, cwd: sm.getHeader()?.cwd ?? "", leafId: activeLeaf, models: sdk.inner.modelRuntime,
+      });
+      const context = attachTranscriptNotices(buildSessionContext(entries, before ?? activeLeaf, options), notices);
+      return NextResponse.json({ context, tail, before: before ?? null });
+    }
 
-    return NextResponse.json({ context, tail, before: before ?? null });
+    const rpc = getRpcSession(id);
+    const filePath = (rpc?.isAlive() && rpc.sessionFile) || await resolveSessionPath(id);
+    const context = filePath ? withIndexedTranscript(filePath, (index, bytes) => {
+      const diskLeaf = getRpcSessionLeafIdOnDisk(id);
+      const activeLeaf = leafId ?? (diskLeaf === undefined ? index.entries.at(-1)?.id ?? null : diskLeaf);
+      const notices = readSessionTranscriptNotices({ entries: index.entries, cwd: index.header.cwd, leafId: activeLeaf });
+      return attachTranscriptNotices(buildIndexedSessionContext(index, bytes, before ?? activeLeaf, options), notices);
+    }) : null;
+    if (context) return NextResponse.json({ context, tail, before: before ?? null });
+    if (rpc && "getTransientInfo" in rpc && rpc.getTransientInfo(true)) {
+      return NextResponse.json({ context: buildSessionContext([], null, options), tail, before: before ?? null });
+    }
+    return NextResponse.json({ error: "Session not found" }, { status: 404 });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

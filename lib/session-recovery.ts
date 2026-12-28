@@ -83,11 +83,7 @@ export interface RecoveryDependencies {
   getSession?: typeof getRpcSession;
   startSession?: typeof startRpcSession;
   sendRestartMessage?: (
-    session: { inner: { sendCustomMessage: (message: {
-      customType: string;
-      content: string;
-      display: boolean;
-    }, options: { triggerTurn: boolean }) => Promise<unknown> } },
+    session: NonNullable<ReturnType<typeof getRpcSession>>,
     content: string,
   ) => Promise<unknown>;
   sessionFileExists?: (path: string) => boolean;
@@ -130,7 +126,7 @@ export async function recoverInterruptedSessions(
     resumeInterruptedSubagent(run.sessionId, prompt));
   const notifySubagentParent = dependencies.notifySubagentParent ?? notifySubagentParentResult;
   const sendRestartMessage = dependencies.sendRestartMessage ?? (async (session, content) => {
-    await session.inner.sendCustomMessage({
+    await session.sendCustomMessage({
       customType: POD_RESTART_CUSTOM_TYPE,
       content,
       display: true,
@@ -142,7 +138,7 @@ export async function recoverInterruptedSessions(
   });
   const writeBackgroundTask = dependencies.writeBackgroundTask ?? writeBackgroundTaskMetadata;
   const sendBackgroundTaskMessage = dependencies.sendBackgroundTaskMessage ?? (async (session, message, options) => {
-    await session.inner.sendCustomMessage(message, options);
+    await session.sendCustomMessage(message, options);
   });
 
   let resumed = 0;
@@ -222,7 +218,7 @@ export async function recoverInterruptedSessions(
       );
       continue;
     }
-    if (typeof session.prepareMcpForRun === "function") {
+    if ("prepareMcpForRun" in session && typeof session.prepareMcpForRun === "function") {
       try {
         await session.prepareMcpForRun(AbortSignal.timeout(15_000));
       } catch {
@@ -318,7 +314,7 @@ export async function recoverInterruptedSessions(
       );
       continue;
     }
-    if (typeof session.prepareMcpForRun === "function") {
+    if ("prepareMcpForRun" in session && typeof session.prepareMcpForRun === "function") {
       try {
         await session.prepareMcpForRun(AbortSignal.timeout(15_000));
       } catch {

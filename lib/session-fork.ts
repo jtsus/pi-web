@@ -1,5 +1,5 @@
 import { randomBytes } from "crypto";
-import { existsSync, writeFileSync } from "fs";
+import { closeSync, existsSync, openSync, writeFileSync } from "fs";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { forkSessionName, sessionDisplayTitle } from "./session-fork-name";
 import { scanSessionFileInfo } from "./session-list-scanner";
@@ -95,19 +95,54 @@ export function forkSessionBranch(
     randomBytes(2).toString("hex"),
     typeof manager.getHeader()?.parentSession === "string",
   );
-  const path = manager.createBranchedSession(leafId);
+  if (!manager.createBranchedSession(leafId)) throw new Error("Failed to fork the session");
   // Appended to the copy's file; a shell-only copy keeps it in memory until
   // it is written below.
   if (name) manager.appendSessionInfo(name);
-  if (path && !existsSync(path)) {
-    // pi writes the copy only once it has a user or assistant message; a
-    // shell-only branch (pi-web keeps those sessions) is written here.
-    const header = manager.getHeader();
-    if (header) {
-      const content = [header, ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-      writeFileSync(path, content, { encoding: "utf8", flag: "wx" });
+  return { ...finishSessionCopy(manager), name };
+}
+
+/** A stream worker retains its session when a message-level fork is made. */
+export function copySessionAtEntry(
+  sourcePath: string,
+  mode: "fork" | "fork_branch" | "clone",
+  entryId?: string | null,
+): { sessionId: string; path: string } | null {
+  if (!existsSync(sourcePath)) {
+    if (mode === "clone") return null;
+    throw new SessionForkError("unsaved", "This session has not been saved yet. Send a message before forking it.");
+  }
+  let manager = SessionManager.open(sourcePath);
+  const targetId = entryId === undefined && mode === "clone" ? manager.getLeafId() : entryId;
+  if (!targetId) {
+    if (mode === "clone") return null;
+    throw new Error("Invalid branch entry id");
+  }
+  const target = manager.getEntry(targetId);
+  if (!target) throw new Error("Invalid branch entry id");
+  if (mode === "clone" && !manager.getBranch(targetId).some((entry) => entry.type === "message" && entry.message.role === "assistant")) return null;
+  const leafId = mode === "fork" ? target.parentId : targetId;
+  if (leafId) {
+    if (!manager.createBranchedSession(leafId)) throw new Error("Failed to fork the session");
+  } else {
+    manager = SessionManager.create(manager.getCwd(), manager.getSessionDir(), { parentSession: sourcePath });
+  }
+  return finishSessionCopy(manager);
+}
+
+function finishSessionCopy(manager: SessionManager): { sessionId: string; path: string } {
+  const path = manager.getSessionFile();
+  if (!path) throw new Error("Failed to fork the session");
+  if (!existsSync(path)) {
+    // Pi waits for a user or assistant message to write the copy. Write
+    // empty and shell-only forks ourselves, one entry at a time.
+    const fd = openSync(path, "wx", 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(manager.getHeader())}\n`);
+      for (const entry of manager.getEntries()) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+    } finally {
+      closeSync(fd);
     }
   }
-  if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
-  return { sessionId: manager.getSessionId(), path, name };
+  return { sessionId: manager.getSessionId(), path };
 }

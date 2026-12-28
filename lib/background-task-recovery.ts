@@ -1,8 +1,9 @@
 import { readdir, readFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { opendirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { readProcessStartTime } from "./run-journal";
+import { readRegularFileText } from "./regular-file";
 
 export const BACKGROUND_TASK_NOTIFICATION_TYPE = "background-task-notification";
 export const BACKGROUND_TASK_DIR_NAME = ".pi/tasks";
@@ -72,6 +73,32 @@ export function sanitizeBackgroundTaskSessionId(value: string): string {
 
 export function getBackgroundTaskRuntimeDir(cwd: string, sessionId: string, pid: number): string {
   return join(cwd, BACKGROUND_TASK_DIR_NAME, `${sanitizeBackgroundTaskSessionId(sessionId)}-${pid}`);
+}
+
+/** A same-process background task owns callbacks that would be lost on idle shutdown. */
+export function hasUnsettledLocalBackgroundTasks(cwd: string, sessionId: string, pid = process.pid): boolean {
+  if (!cwd || !sessionId) return false;
+  const runtimePath = getBackgroundTaskRuntimeDir(cwd, sessionId, pid);
+  try {
+    const dir = opendirSync(runtimePath);
+    try {
+      for (let count = 0; count < 512; count++) {
+        const file = dir.readSync();
+        if (!file) return false;
+        if (!file.isFile() || !file.name.endsWith(".json")) continue;
+        const source = readRegularFileText(join(runtimePath, file.name), MAX_BACKGROUND_TASK_METADATA_BYTES);
+        if (!source) continue;
+        const task = parseBackgroundTaskMetadata(JSON.parse(source));
+        if (task && (task.status === "running" || (task.notifyOnCompletion !== false && task.notified !== true))) return true;
+      }
+      return true; // Stop scanning a large directory without risking an active task.
+    } finally {
+      dir.closeSync();
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
 }
 
 function parseRuntimeDir(name: string): ParsedRuntimeDir | null {

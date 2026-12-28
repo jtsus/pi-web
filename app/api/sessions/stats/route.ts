@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
-import { getRpcSession } from "@/lib/rpc-manager";
-import { openSessionManager, resolveSessionPath } from "@/lib/session-reader";
+import { getSdkRpcSession } from "@/lib/rpc-manager";
+import { resolveSessionPath } from "@/lib/session-reader";
+import { readIndexedSessionStats } from "@/lib/transcript-index";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { computeSessionStats, type SessionUsageSummary } from "@/lib/session-stats";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { SESSION_ID_PATTERN } from "@/lib/session-ui-state-shared";
@@ -18,30 +20,28 @@ export const dynamic = "force-dynamic";
 const MAX_SESSION_STATS_IDS = 200;
 const NO_STORE = { "Cache-Control": "no-store" };
 
-type SessionManagerLike = ReturnType<typeof openSessionManager>;
-
 interface CachedSummary {
   entryCount: number;
   lastEntryId: string | undefined;
   summary: SessionUsageSummary;
 }
 
-const summaries = new WeakMap<SessionManagerLike, CachedSummary>();
+const summaries = new WeakMap<SessionManager, CachedSummary>();
 
 function refusal(status: number, error: string) {
   return NextResponse.json({ error }, { status, headers: NO_STORE });
 }
 
 async function readSummary(id: string): Promise<SessionUsageSummary | null> {
-  const rpc = getRpcSession(id);
-  let sm: SessionManagerLike;
-  if (rpc?.isAlive()) {
-    sm = rpc.inner.sessionManager as SessionManagerLike;
-  } else {
+  const rpc = getSdkRpcSession(id);
+  if (!rpc?.isAlive()) {
     const path = await resolveSessionPath(id);
-    if (!path) return null;
-    sm = openSessionManager(path);
+    const snapshot = path ? readIndexedSessionStats(path) : null;
+    if (!snapshot) return null;
+    const { tokens, cost, toolCalls } = snapshot.stats;
+    return { tokens, cost, toolCalls, totalActiveMs: snapshot.totalActiveMs };
   }
+  const sm = rpc.inner.sessionManager;
   const entries = sm.getEntries();
   const lastEntryId = (entries[entries.length - 1] as { id?: string } | undefined)?.id;
   const cached = summaries.get(sm);

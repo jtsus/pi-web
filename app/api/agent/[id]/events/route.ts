@@ -1,6 +1,6 @@
 import { createAgentEventStream } from "@/lib/agent-event-stream";
+import { hasObservedAgentRuntime } from "@/lib/agent-runtime-observation";
 import { resolveSessionPath } from "@/lib/session-reader";
-import { getRpcSession, startRpcSession } from "@/lib/rpc-manager";
 
 export const dynamic = "force-dynamic";
 
@@ -12,21 +12,17 @@ export async function GET(
   const { id } = await params;
   if (req.signal.aborted) return new Response(null, { status: 204 });
 
-  // Fast path: already-running session
-  const session = getRpcSession(id);
-  let sessionPromise;
-  if (session?.isAlive()) {
-    sessionPromise = Promise.resolve(session);
-  } else {
+  // A saved session can be observed while cold. A published runtime can also
+  // be observed before it writes a file (e.g. an explicit new-session command).
+  if (!hasObservedAgentRuntime(id)) {
     const filePath = await resolveSessionPath(id);
-    if (!filePath) {
+    if (req.signal.aborted) return new Response(null, { status: 204 });
+    if (!filePath && !hasObservedAgentRuntime(id)) {
       return new Response("Session not found", { status: 404 });
     }
-    if (req.signal.aborted) return new Response(null, { status: 204 });
-    sessionPromise = startRpcSession(id, filePath, undefined).then((result) => result.session);
   }
 
-  const stream = createAgentEventStream(req, id, sessionPromise);
+  const stream = createAgentEventStream(req, id);
 
   return new Response(stream, {
     headers: {

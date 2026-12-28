@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getRpcSession } from "@/lib/rpc-manager";
+import { getRpcSession, getRpcSessionLeafIdOnDisk, getSdkRpcSession } from "@/lib/rpc-manager";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { forkSessionBranch, readForkSourceTitle, SessionForkError } from "@/lib/session-fork";
 import {
@@ -54,8 +54,8 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     // synchronously in this process, so the leaf read here and the file read
     // by forkSessionBranch() see the same entries. The leaf is the one
     // GET /api/sessions/[id] shows: the open wrapper's, else the file's.
-    const wrapper = getRpcSession(id);
-    let liveLeafId = wrapper?.isAlive() ? wrapper.inner.sessionManager.getLeafId() : undefined;
+    const wrapper = getSdkRpcSession(id);
+    let liveLeafId = wrapper?.isAlive() ? wrapper.inner.sessionManager.getLeafId() : getRpcSessionLeafIdOnDisk(id);
     if (wrapper && liveLeafId !== undefined && !wrapper.isRunning()) {
       // Another pi process appended to the file of an idle wrapper: a page
       // load (GET ?force=1) would drop the wrapper and show the file instead.
