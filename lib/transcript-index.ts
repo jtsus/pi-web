@@ -59,10 +59,6 @@ function fingerprint(stat: Stats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function stringField(json: TranscriptJson, maxBytes?: number): string | undefined {
   const range = json.string();
   return range && json.decode(range, maxBytes ?? 4096);
