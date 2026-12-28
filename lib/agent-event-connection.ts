@@ -13,7 +13,7 @@ export class AgentEventConnectionError extends Error {
   constructor(public readonly status: AgentEventConnectionStatus, message?: string) {
     super(message ?? (
       status === "ready_timeout"
-        ? "Timed out starting the agent session. Please try again."
+        ? "Timed out connecting to the agent event stream. Please try again."
         : "Failed to connect to the agent event stream. Please try again."
     ));
     this.name = "AgentEventConnectionError";
@@ -50,7 +50,7 @@ export interface AgentEventConnectionOptions {
 
 const EVENT_SOURCE_OPEN = 1;
 
-/** Owns the EventSource, agent-readiness handshake, and passive reconnect. */
+/** Owns the EventSource, transport-readiness handshake, and passive reconnect. */
 export class AgentEventConnection {
   private current: Connection | null = null;
   private retry: { sessionId: string; timer: ReturnType<typeof setTimeout> } | null = null;
@@ -155,7 +155,9 @@ export class AgentEventConnection {
       }
 
       if (event.type === "heartbeat") return;
-      if (event.type === "connected") {
+      // Attachment changes arrive as more connected snapshots on the same
+      // transport. Forward them without restarting its handshake or watchdog.
+      if (event.type === "connected" && !attempt.ready) {
         attempt.ready = true;
         attempt.succeed();
         this.stopRetrying();
@@ -222,7 +224,7 @@ export class AgentEventConnection {
   }
 }
 
-/** What `POST /api/agent/[id]/lease` answers besides keeping the session alive. */
+/** Activity reported by `POST /api/agent/[id]/lease`; probing is not a runtime hold. */
 export interface SessionLeaseReply {
   running?: boolean;
   awaitingInput?: boolean;

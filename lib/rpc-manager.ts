@@ -16,7 +16,13 @@ import {
   createProjectCommandBashOperations,
   preferUserBashExtension,
 } from "./project-command-env";
-import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, readLatestSessionEntryId, resolveSessionPath } from "./session-reader";
+import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, readLatestSessionEntryId, readSessionHeader, resolveSessionPath } from "./session-reader";
+import { publishAgentRuntime } from "./agent-runtime-observation";
+import { BOLT_BACKEND_TYPE, BoltSession, boltExecutable, boltWorkingDirectory } from "./bolt-session";
+import { readLatestIndexedCustomEntry } from "./transcript-index";
+import { hasUnsettledLocalBackgroundTasks } from "./background-task-recovery";
+import { clearSessionCursor, getSessionCursor, rememberSessionCursor } from "./session-cursor";
+import { detectSessionMemoryPressure, evictIdleSessions, IDLE_PRESSURE_SWEEP_MS } from "./session-idle-pressure";
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { notifySessionComplete } from "./web-push";
@@ -46,7 +52,7 @@ import {
   subagentToolOptions,
   SUBAGENT_CONTROL_TOOL_NAMES,
 } from "./subagents";
-import { createSubagentController } from "./subagent-runtime";
+import { createSubagentController, hasUnsettledSubagentRun } from "./subagent-runtime";
 import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
@@ -59,12 +65,13 @@ import { mcpPromptPreparation, type McpCommandCandidate } from "./mcp-command";
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { parseAskUserAnswers, preferPiWebAskUserExtension, type AskUserHost, type AskUserPromptOutcome, type AskUserPromptRequest } from "./ask-user";
 import { createSubagentSkillsBinding } from "./subagent-skills";
-import { isNestedToolExecutionEvent } from "./agent-event-wire";
+import { isNestedToolExecutionEvent, toClientAgentEvent } from "./agent-event-wire";
 import { collectLiveAssistantNotices, readShowCacheMissNotices, withSessionPrices } from "./transcript-notices-server";
 import {
   appendClearedSessionToolSelection,
   appendSessionToolSelection,
   readSessionToolSelection,
+  TOOL_SELECTION_TYPE,
   validateSessionToolSelection,
 } from "./session-tool-selection";
 
@@ -236,6 +243,8 @@ const COMMANDS_ALLOWED_DURING_SESSION_REPLACEMENT = new Set([
 ]);
 
 export interface RpcSessionStartOptions {
+  /** Subagent control requires the SDK and its persisted resource policy. */
+  sdkOnly?: boolean;
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
   allowInitialModelFallback?: boolean;
@@ -332,6 +341,8 @@ export class AgentSessionWrapper {
   private extensionWidgetsResetting = false;
   private pendingPromptCount = 0;
   private activeMutatingCommands = 0;
+  private explicitRuntimeUsers = 0;
+  lastUsedAt = Date.now();
   private sessionReplacement: "fork" | "clone" | null = null;
   private agentRunNeedsCompletion = false;
   // Whether this process wrote an active-run journal for the current run.
@@ -411,6 +422,55 @@ export class AgentSessionWrapper {
     return this._alive && (this.pendingPromptCount > 0 || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning);
   }
 
+  private hasIdleProtection(): boolean {
+    // Pi's public pendingMessageCount covers steering and follow-up, but not
+    // custom messages extensions queue with deliverAs: nextTurn.
+    const nextTurn: unknown = Reflect.get(this.inner, "_pendingNextTurnMessages");
+    return this.isRunning() || this.inner.isIdle === false || this.activeMutatingCommands > 0 || this.explicitRuntimeUsers > 0
+      || (Array.isArray(nextTurn) && nextTurn.length > 0)
+      || Boolean(this.sessionReplacement || this.mcpPromptWait)
+      || Boolean(this.extensionBindingPromise && !this.extensionsBound && !this.extensionBindingError)
+      || (this.inner.pendingMessageCount ?? 0) > 0
+      || this.pendingUiResponses.size > 0 || this.pendingAskUsers.size > 0 || this.activeCustomUis.size > 0
+      || hasUnsettledSubagentRun(this.sessionId)
+      || hasUnsettledLocalBackgroundTasks(this.inner.sessionManager?.getCwd?.(), this.sessionId)
+      || hasActiveSessionLivenessProvider({ sessionId: this.sessionId, sessionFile: this.sessionFile || undefined });
+  }
+
+  canEvictIdle(): boolean {
+    // An empty prepared composer has no JSONL to reopen. Its own idle timer
+    // can expire it; keep it out of the pressure sweep.
+    return this.isAlive() && Boolean(this.sessionFile && existsSync(this.sessionFile)) && !this.hasIdleProtection();
+  }
+
+  evictIdle(): void {
+    if (!this.canEvictIdle()) return;
+    this.rememberLeafBeforeIdleShutdown();
+    void this.shutdown().catch(logIdleShutdownError);
+  }
+
+  private rememberLeafBeforeIdleShutdown(): void {
+    if (!this.sessionFile || !existsSync(this.sessionFile)) return;
+    const manager = this.inner.sessionManager;
+    const leafId = manager.getLeafId();
+    if (leafId !== manager.getEntries().at(-1)?.id) rememberSessionCursor(this.sessionId, this.sessionFile, leafId);
+  }
+
+  async withRuntimeInUse<T>(work: () => Promise<T>): Promise<T> {
+    if (!this.isAlive()) throw new Error("The session is closing");
+    this.explicitRuntimeUsers += 1;
+    this.resetIdleTimer();
+    try {
+      return await work();
+    } finally {
+      this.explicitRuntimeUsers -= 1;
+      this.resetIdleTimer();
+    }
+  }
+
+  sendCustomMessage: AgentSessionLike["sendCustomMessage"] = (message, options) =>
+    this.withRuntimeInUse(() => this.inner.sendCustomMessage(message, options));
+
   /**
    * True while an extension's blocking dialog is unanswered: select, confirm,
    * input, editor, or a custom overlay still open. The run is parked on a promise
@@ -433,7 +493,7 @@ export class AgentSessionWrapper {
    * prompt that started during the probe cannot be disposed.
    */
   evictIfDiskAhead(): boolean {
-    if (!this.isAlive() || this.isRunning()) return false;
+    if (!this.isAlive() || this.hasIdleProtection()) return false;
     const diskLatestId = readLatestSessionEntryId(this.sessionFile);
     if (!diskLatestId || this.inner.sessionManager.getEntry(diskLatestId)) return false;
     if (this.isRunning()) return false;
@@ -514,7 +574,11 @@ export class AgentSessionWrapper {
     const toolCallId = event.toolCallId;
     if (typeof toolCallId !== "string" || isNestedToolExecutionEvent(event)) return;
     if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
-      this.activeToolEvents.set(toolCallId, event);
+      const replay = toClientAgentEvent(event);
+      if (!replay) return;
+      this.activeToolEvents.delete(toolCallId);
+      if (this.activeToolEvents.size >= 16) this.activeToolEvents.delete(this.activeToolEvents.keys().next().value!);
+      this.activeToolEvents.set(toolCallId, replay);
     } else if (event.type === "tool_execution_end") {
       this.activeToolEvents.delete(toolCallId);
       const nestedPrefix = `${toolCallId}/`;
@@ -754,6 +818,7 @@ export class AgentSessionWrapper {
       if (this.idleTimer) clearTimeout(this.idleTimer);
       return;
     }
+    this.lastUsedAt = Date.now();
     if (!this.isRunning()) this.forceShutdownOnIdle = false;
     // A stuck user reloads, reopens the session or presses Stop again, and
     // each of those commands lands here. Moving the forced deadline for them
@@ -768,16 +833,12 @@ export class AgentSessionWrapper {
     this.forcedIdleTimerArmed = timeoutMs !== 0 && this.forceShutdownOnIdle;
     if (timeoutMs === 0) return;
     this.idleTimer = setTimeout(() => {
-      if (!this.forceShutdownOnIdle && (this.isRunning() || hasActiveSessionLivenessProvider({
-        sessionId: this.sessionId,
-        sessionFile: this.sessionFile || undefined,
-      }))) {
+      if (!this.forceShutdownOnIdle && this.hasIdleProtection()) {
         this.resetIdleTimer();
         return;
       }
-      void this.shutdown().catch((error) => {
-        console.error("[pi-web] failed to shut down idle session:", error instanceof Error ? error.message : error);
-      });
+      if (!this.forceShutdownOnIdle) this.rememberLeafBeforeIdleShutdown();
+      void this.shutdown().catch(logIdleShutdownError);
     }, timeoutMs);
   }
 
@@ -1074,7 +1135,9 @@ export class AgentSessionWrapper {
           // so a session that has not sent anything yet falls back to the session getter, which
           // renders the prompt from the current options. The getter alone would drop those
           // per-run changes again once the run ends.
-          systemPrompt: this.exactSystemPrompt?.() ?? (this.inner.agent.state?.systemPrompt || this.inner.systemPrompt || ""),
+          ...(command.includeSystemPrompt !== false ? {
+            systemPrompt: this.exactSystemPrompt?.() ?? (this.inner.agent.state?.systemPrompt || this.inner.systemPrompt || ""),
+          } : {}),
           thinkingLevel: this.inner.agent.state?.thinkingLevel ?? "off",
           extensionStatuses: this.getExtensionStatuses(),
           extensionWidgets: this.getExtensionWidgets(),
@@ -1452,8 +1515,7 @@ export class AgentSessionWrapper {
     if (!this._alive) return;
     this._alive = false;
     this.disposeMcpHost();
-    // Tell attached SSE listeners to drop this instance so the browser
-    // EventSource errors and reconnects instead of staying OPEN on a dead wrapper.
+    // An observer detaches from this instance and stays subscribed to the id.
     this.emit({ type: "session_shutdown" });
     if (this.idleTimer) clearTimeout(this.idleTimer);
     if (this.inner.isBashRunning) this.inner.abortBash();
@@ -2203,13 +2265,39 @@ export class AgentSessionWrapper {
 // Session registry
 // ============================================================================
 
+export type RpcSession = AgentSessionWrapper | BoltSession;
+type StartedRpcSession = { session: RpcSession; realSessionId: string };
+
+function isBoltSession(session: RpcSession): session is BoltSession {
+  return "backend" in session && session.backend === "bolt";
+}
+
+function onRpcSessionComplete(sessionId: string, sessionName: string | undefined): void {
+  void notifySessionComplete(sessionId, sessionName).catch((error) => {
+    console.error("[pi-web] failed to send completion push:", error instanceof Error ? error.message : error);
+  });
+}
+
+async function readBoltSessionOptions(filePath: string): Promise<{ toolNames?: string[] } | undefined> {
+  const marker = await readLatestIndexedCustomEntry(filePath, BOLT_BACKEND_TYPE);
+  if (marker?.type !== "custom" || marker.data === null || typeof marker.data !== "object"
+      || !("backend" in marker.data) || marker.data.backend !== "bolt"
+      || !("version" in marker.data) || marker.data.version !== 1) return;
+  const selection = await readLatestIndexedCustomEntry(filePath, TOOL_SELECTION_TYPE);
+  return { toolNames: selection ? readSessionToolSelection([selection]) : undefined };
+}
+
+function logIdleShutdownError(error: unknown): void {
+  console.error("[pi-web] failed to shut down idle session:", error instanceof Error ? error.message : error);
+}
+
 declare global {
-  var __piSessions: Map<string, AgentSessionWrapper> | undefined;
-  var __piStartLocks: Map<string, Promise<{ session: AgentSessionWrapper; realSessionId: string }>> | undefined;
+  var __piSessions: Map<string, RpcSession> | undefined;
+  var __piStartLocks: Map<string, Promise<StartedRpcSession>> | undefined;
   var __piStartingSessionCwds: Map<string, number> | undefined;
 }
 
-function getRegistry(): Map<string, AgentSessionWrapper> {
+function getRegistry(): Map<string, RpcSession> {
   if (!globalThis.__piSessions) {
     globalThis.__piSessions = new Map();
     const destroy = () => globalThis.__piSessions?.forEach((session) => session.destroy());
@@ -2222,11 +2310,19 @@ function getRegistry(): Map<string, AgentSessionWrapper> {
     process.once("exit", destroy);
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
+    const sweep = setInterval(() => {
+      const sessions = globalThis.__piSessions;
+      if (!sessions?.size) return;
+      // During dev, a hot-reloaded wrapper can predate the idle sweep API.
+      const candidates = [...sessions.values()].filter((session) => typeof session.canEvictIdle === "function");
+      evictIdleSessions(candidates, detectSessionMemoryPressure());
+    }, IDLE_PRESSURE_SWEEP_MS);
+    sweep.unref();
   }
   return globalThis.__piSessions;
 }
 
-function registerRpcWrapper(wrapper: AgentSessionWrapper): void {
+function registerRpcWrapper(wrapper: RpcSession): void {
   const registry = getRegistry();
   const sessionId = wrapper.sessionId;
   if (wrapper.sessionFile) cacheSessionPath(sessionId, wrapper.sessionFile);
@@ -2235,6 +2331,7 @@ function registerRpcWrapper(wrapper: AgentSessionWrapper): void {
   // the closing wrapper must not unregister that replacement.
   wrapper.onDestroy(() => {
     if (registry.get(sessionId) === wrapper) registry.delete(sessionId);
+    publishAgentRuntime(sessionId, null, wrapper);
   });
   // A wrapper registered before a hot reload still unregisters by id alone.
   const previous = registry.get(sessionId);
@@ -2242,12 +2339,14 @@ function registerRpcWrapper(wrapper: AgentSessionWrapper): void {
     previous.onDestroy(() => {});
   }
   registry.set(sessionId, wrapper);
-  wrapper.start();
-  if (!wrapper.isChatOnly()) wrapper.beginExtensionBinding();
+  clearSessionCursor(sessionId);
+  if (!isBoltSession(wrapper)) wrapper.start();
+  publishAgentRuntime(sessionId, wrapper);
+  if (!isBoltSession(wrapper) && !wrapper.isChatOnly()) wrapper.beginExtensionBinding();
 }
 
 const SUBAGENT_CONTROLLER = createSubagentController({
-  getSession: (sessionId) => getRegistry().get(sessionId),
+  getSession: getSdkRpcSession,
   registerSession: (inner, options) => {
     const wrapper = new AgentSessionWrapper(inner, {
       ...(options?.exactSystemPrompt !== undefined
@@ -2260,8 +2359,11 @@ const SUBAGENT_CONTROLLER = createSubagentController({
     registerRpcWrapper(wrapper);
     return wrapper;
   },
-  reopenSession: async (sessionId, sessionFile) =>
-    (await startRpcSession(sessionId, sessionFile, undefined)).session,
+  reopenSession: async (sessionId, sessionFile) => {
+    const { session } = await startRpcSession(sessionId, sessionFile, undefined, { sdkOnly: true });
+    if (isBoltSession(session)) throw new Error("Subagents require a Pi SDK session");
+    return session;
+  },
   resolveSessionPath,
   invalidateSessionList: invalidateSessionListCache,
   isBuiltInSubagentsEnabled,
@@ -2287,13 +2389,13 @@ export function notifySubagentParent(run: SubagentRunInfo) {
   return SUBAGENT_CONTROLLER.extensionRuntime.notifyParent(run);
 }
 
-function getLocks(): Map<string, Promise<{ session: AgentSessionWrapper; realSessionId: string }>> {
+function getLocks(): Map<string, Promise<StartedRpcSession>> {
   if (!globalThis.__piStartLocks) globalThis.__piStartLocks = new Map();
   return globalThis.__piStartLocks;
 }
 
 const CLOSING_SESSION_WAIT_MARGIN_MS = 1_000;
-const closingSessionWaits = new WeakMap<AgentSessionWrapper, { done: boolean; promise: Promise<void> }>();
+const closingSessionWaits = new WeakMap<RpcSession, { done: boolean; promise: Promise<void> }>();
 
 /**
  * The wait for a wrapper of `sessionId` that is shutting down, or null when there is none
@@ -2314,13 +2416,15 @@ function closingRpcSessionWait(sessionId: string): Promise<void> | null {
     const entry = { done: false, promise: Promise.resolve() };
     entry.promise = closing.waitUntilDisposed(SESSION_SHUTDOWN_DEADLINE_MS + CLOSING_SESSION_WAIT_MARGIN_MS)
       .then((disposed) => {
-        if (!disposed) console.warn(`[pi-web] session ${sessionId} is still shutting down; starting it again anyway`);
+        if (disposed) return;
+        if (isBoltSession(closing)) throw new Error("Pi-Bolt is still closing this session. Try again when it exits.");
+        console.warn(`[pi-web] session ${sessionId} is still shutting down; starting it again anyway`);
       })
       .finally(() => { entry.done = true; });
     closingSessionWaits.set(closing, entry);
     wait = entry;
   }
-  return wait.done ? null : wait.promise;
+  return wait.done && !isBoltSession(closing) ? null : wait.promise;
 }
 
 function normalizeRpcCwd(cwd: string): string {
@@ -2348,12 +2452,24 @@ function trackStartingSession(cwd: string): () => void {
   };
 }
 
-export function getRpcSession(sessionId: string): AgentSessionWrapper | undefined {
+export function getRpcSession(sessionId: string): RpcSession | undefined {
   return getRegistry().get(sessionId);
 }
 
+export function getSdkRpcSession(sessionId: string): AgentSessionWrapper | undefined {
+  const session = getRpcSession(sessionId);
+  return session && !isBoltSession(session) ? session : undefined;
+}
+
+/** Leaf override for disk readers, including an evicted runtime's tree selection. */
+export function getRpcSessionLeafIdOnDisk(sessionId: string): string | null | undefined {
+  const session = getRpcSession(sessionId);
+  if (session?.isAlive()) return isBoltSession(session) ? session.leafIdOnDisk : undefined;
+  return getSessionCursor(sessionId)?.leafId;
+}
+
 export interface SetRpcSessionToolsResult {
-  session: AgentSessionWrapper;
+  session: RpcSession;
   sessionId: string;
   recreated: boolean;
 }
@@ -2381,7 +2497,12 @@ export async function setRpcSessionTools(
     // come up without the selection while this call reported success.
     const pending = closingRpcSessionWait(sessionId) ?? getLocks().get(sessionId);
     if (pending) {
-      await pending.catch(() => undefined);
+      await pending;
+      return setRpcSessionTools(sessionId, sessionFile, requestedToolNames);
+    }
+    const cwd = readSessionHeader(sessionFile)?.cwd;
+    if (cwd && boltWorkingDirectory(cwd) && await readBoltSessionOptions(sessionFile)) {
+      await startRpcSession(sessionId, sessionFile, cwd);
       return setRpcSessionTools(sessionId, sessionFile, requestedToolNames);
     }
     const manager = SessionManager.open(sessionFile, undefined);
@@ -2396,6 +2517,18 @@ export async function setRpcSessionTools(
   }
 
   if (existing.isRunning()) throw new Error("Cannot change tools while the session is running");
+  if (isBoltSession(existing)) {
+    const file = existsSync(existing.sessionFile) ? existing.sessionFile : "";
+    const { model, thinkingLevel } = await existing.closeForToolSelection(toolNames);
+    invalidateSessionListCache();
+    const started = await startRpcSession(file ? sessionId : `__recreate__${randomUUID()}`, file, existing.cwd, {
+      ...(toolNames !== undefined ? { toolNames } : {}),
+      ...(!file && model ? { initialModel: { provider: model.provider, modelId: model.id } } : {}),
+      ...(!file && thinkingLevel && THINKING_LEVEL_NAMES.has(thinkingLevel as ThinkingLevel)
+        ? { thinkingLevel: thinkingLevel as ThinkingLevel } : {}),
+    });
+    return { session: started.session, sessionId: started.realSessionId, recreated: true };
+  }
   if (readSubagentSessionResources(existing.inner.sessionManager.getEntries() as unknown as SessionEntry[])) {
     throw new Error("Subagent tool selection is fixed by its profile");
   }
@@ -2465,6 +2598,11 @@ export function getRpcSessionInfos(options: { includeTransient?: boolean } = {})
   for (const session of getRegistry().values()) {
     if (typeof session.isAlive !== "function" || !session.isAlive()) continue;
 
+    if (isBoltSession(session)) {
+      const info = session.getTransientInfo(options.includeTransient === true);
+      if (info) sessions.push(info);
+      continue;
+    }
     const manager = session.inner?.sessionManager;
     if (!manager) continue;
     const header = manager.getHeader();
@@ -2576,7 +2714,7 @@ export async function startRpcSession(
   sessionFile: string,
   cwd: string | undefined,
   options: RpcSessionStartOptions = {},
-): Promise<{ session: AgentSessionWrapper; realSessionId: string }> {
+): Promise<StartedRpcSession> {
   const { initialModel, allowInitialModelFallback, thinkingLevel } = options;
   const requestedToolNames = options.toolNames === undefined
     ? undefined
@@ -2593,17 +2731,51 @@ export async function startRpcSession(
   const closingWait = closingRpcSessionWait(sessionId);
   if (closingWait) {
     // Concurrent starts share this lock, then the one start that follows it.
-    const waiting: Promise<{ session: AgentSessionWrapper; realSessionId: string }> = closingWait.then(() => {
-      if (locks.get(sessionId) === waiting) locks.delete(sessionId);
+    const release = () => { if (locks.get(sessionId) === waiting) locks.delete(sessionId); };
+    const waiting: Promise<StartedRpcSession> = closingWait.then(() => {
+      release();
       return startRpcSession(sessionId, sessionFile, cwd, options);
+    }, (error: unknown) => {
+      release();
+      throw error;
     });
     locks.set(sessionId, waiting);
     return waiting;
   }
 
+  const sessionHeader = sessionFile ? readSessionHeader(sessionFile) : null;
+  const candidateCwd = sessionHeader?.cwd ?? cwd;
+  const cursor = sessionFile ? getSessionCursor(sessionId, sessionFile) : undefined;
+  if (!options.sdkOnly && candidateCwd && boltWorkingDirectory(candidateCwd)) {
+    const finishStarting = trackStartingSession(candidateCwd);
+    const starting = (async () => {
+      const persisted = sessionFile ? await readBoltSessionOptions(sessionFile) : undefined;
+      if (sessionFile && !persisted) return;
+      const toolNames = persisted?.toolNames ?? requestedToolNames;
+      const session = await BoltSession.open({
+        executable: boltExecutable(), agentDir: getAgentDir(), cwd: candidateCwd, sessionFile,
+        ...(sessionFile ? { expectedSessionId: sessionId } : {}),
+        ...(initialModel ? { initialModel: { provider: initialModel.provider, id: initialModel.modelId } } : {}),
+        thinkingLevel, toolNames, writeToolSelection: !persisted?.toolNames,
+        restoreTargetId: cursor?.targetId,
+        idleTimeoutMs: SESSION_IDLE_TIMEOUT_MS,
+        onComplete: onRpcSessionComplete,
+      });
+      registerRpcWrapper(session);
+      return { session, realSessionId: session.sessionId };
+    })().finally(() => {
+      locks.delete(sessionId);
+      finishStarting();
+    }).then((started) => started ?? startRpcSession(sessionId, sessionFile, cwd, { ...options, sdkOnly: true }));
+    locks.set(sessionId, starting);
+    return starting;
+  }
+
   let sessionManager: SessionManager;
   if (sessionFile) {
     sessionManager = SessionManager.open(sessionFile, undefined);
+    if (cursor?.leafId === null) sessionManager.resetLeaf();
+    else if (cursor?.leafId && sessionManager.getEntry(cursor.leafId)) sessionManager.branch(cursor.leafId);
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
     sessionManager = SessionManager.create(cwd, undefined);
@@ -2864,11 +3036,7 @@ export async function startRpcSession(
     const wrapper = new AgentSessionWrapper(inner, {
       exactSystemPrompt,
       chatOnly,
-      onAgentRunComplete: (completedSessionId, sessionName) => {
-        void notifySessionComplete(completedSessionId, sessionName).catch((error) => {
-          console.error("[pi-web] failed to send completion push:", error instanceof Error ? error.message : error);
-        });
-      },
+      onAgentRunComplete: onRpcSessionComplete,
       suppressCompletionNotifications: Boolean(subagentResources),
       ...(mcpHost ? { mcpHost } : {}),
       ...(chatOnlyExtensionModel ? { chatOnlyExtensionModel } : {}),

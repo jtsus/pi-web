@@ -21,20 +21,18 @@ export async function POST(
       ? { session: existing }
       : await startRpcSession(id, filePath, undefined);
 
-    // globalThis keeps wrappers alive across dev hot reloads; older instances
-    // may predate waitUntilReady(), but those have already completed startup.
-    await session.waitUntilReady?.();
-    const result = await generateSessionTitle(session.inner as unknown as AgentSession);
-
-    if (!session.isAlive()) {
-      return NextResponse.json(
-        { error: "The session was closed while its title was being generated. Please try again." },
-        { status: 409 },
-      );
+    if (!("inner" in session)) {
+      return NextResponse.json({ error: "Automatic titles require the Pi SDK backend. You can still rename this session." }, { status: 409 });
     }
 
-    session.inner.setSessionName(result.title);
-    invalidateSessionListCache();
+    const result = await session.withRuntimeInUse(async () => {
+      await session.waitUntilReady();
+      const title = await generateSessionTitle(session.inner as unknown as AgentSession);
+      if (!session.isAlive()) throw new Error("The session was closed while its title was being generated. Please try again.");
+      session.inner.setSessionName(title.title);
+      invalidateSessionListCache();
+      return title;
+    });
     return NextResponse.json({ title: result.title, usage: result.usage ?? null });
   } catch (error) {
     return NextResponse.json(

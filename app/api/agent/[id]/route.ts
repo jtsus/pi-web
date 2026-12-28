@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isBoltPromptOutcomeUnknown } from "@/lib/bolt-rpc-process";
 import { resolveSessionPath } from "@/lib/session-reader";
 import { startRpcSession, getRpcSession, setRpcSessionTools } from "@/lib/rpc-manager";
 
@@ -62,7 +63,7 @@ export async function POST(
   } catch (error) {
     return NextResponse.json({
       error: error instanceof Error ? error.message : String(error),
-      ...(commandType === "prompt" && !promptAccepted
+      ...(commandType === "prompt" && !promptAccepted && !isBoltPromptOutcomeUnknown(error)
         ? { code: "prompt_rejected", accepted: false }
         : {}),
     }, { status: 500 });
@@ -82,9 +83,9 @@ export async function GET(
       return NextResponse.json({ running: false });
     }
 
-    const state = await session.send({ type: "get_state" }) as Record<string, unknown>;
     // Status reads leave out the system prompt, most of the reply (agentStatusUrl()).
-    if (new URL(req.url).searchParams.get("systemPrompt") === "0") delete state.systemPrompt;
+    const includeSystemPrompt = new URL(req.url).searchParams.get("systemPrompt") !== "0";
+    const state = await session.send({ type: "get_state", includeSystemPrompt });
     return NextResponse.json({ running: true, state });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });

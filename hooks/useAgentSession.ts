@@ -84,8 +84,6 @@ export interface SessionData {
   };
   /** Cumulative usage over ALL session-file entries (incl. compacted history). */
   stats?: SessionFileStats;
-  /** True when GET ?force=1 dropped a stale live wrapper and rebuilt from disk. */
-  wrapperRebuilt?: boolean;
 }
 
 interface AgentEvent {
@@ -245,10 +243,10 @@ const AGENT_STATE_RECONCILE_MS = 15_000;
 const BASH_STATE_RECONCILE_MS = 1_000;
 const EVENT_STREAM_READY_TIMEOUT_MS = 60_000;
 const EVENT_STREAM_RECONNECT_DELAY_MS = 1_000;
-const SESSION_LEASE_RENEW_INTERVAL_MS = 30_000;
+const HIDDEN_SESSION_PROBE_INTERVAL_MS = 30_000;
 // A ready stream silent for two and a half heartbeats is dead (AgentEventConnection reconnects).
 const EVENT_STREAM_STALE_MS = AGENT_EVENT_HEARTBEAT_MS * 2.5;
-// This page's id for the lease that keeps its selected session alive (holdSessionLivenessLease()).
+// The activity probe retains the lease route's page identifier for compatibility.
 let pageLeaseHolder: string | null = null;
 type SessionLeaseOutcome = SessionLeaseReply | "unanswered" | null;
 function sessionLeaseUrl(sid: string): string {
@@ -446,7 +444,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Moves on each time a released stream is opened again, so the release
   // effect arms its grace anew for a page still hidden.
   const [eventStreamReattachCount, setEventStreamReattachCount] = useState(0);
-  // The lease request in flight: the renewal tick and the release check share it.
   const leaseRequestRef = useRef<{ sid: string; promise: Promise<SessionLeaseOutcome> } | null>(null);
   const reattachEventStreamRef = useRef<(sid: string) => void>(() => {});
   const sessionIdRef = useRef<string | null>(session?.id ?? null);
@@ -458,8 +455,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const agentRunningRef = useRef(false);
   const sdkAgentActiveRef = useRef(false);
   const rpcPromptPendingRef = useRef(false);
+  // An idle observation is not a rejection of a prompt still waiting to be sent/accepted.
+  const submittingPromptRef = useRef<number | null>(null);
+  const runtimeAttachmentRef = useRef<{ attached: boolean } | null>(null);
+  // A GET snapshot may arrive after a more recent SSE event. Guard each piece of
+  // state separately so a widget tick does not suppress a prompt/queue refresh.
+  const liveEventVersionsRef = useRef({ activity: 0, queue: 0, statuses: 0, widgets: 0 });
+  const liveSnapshotRequestRef = useRef(0);
   const notifiedPromptRunIdRef = useRef(-1);
   const bashRunningRef = useRef(false);
+  const submittingBashRef = useRef(false);
   const bashRecoveryIdRef = useRef(0);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
   const initialScrollDoneRef = useRef(Boolean(opts.deferInitialScroll));
@@ -688,7 +693,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [applyLiveUsage]);
 
-  const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false, options?: { force?: boolean }) => {
+  const loadSession = useCallback(async (sid: string, showLoading = false, options?: { force?: boolean }) => {
     // Single-flight: concurrent reads for the same session (mount + SSE settle +
     // reconcile) share one request unless the caller forces a fresh read.
     const flightKey = options?.force ? `force:${sid}` : sid;
@@ -797,43 +802,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           loadedEntryIds: d.context.entryIds ?? [],
         });
       }
-      if (d.wrapperRebuilt) {
-        eventConnectionRef.current?.close();
-        eventConnectionRef.current?.maintain(sid);
-      }
-      if (!includeState && d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
-        setLiveThinkingLevel(asConcreteThinkingLevel(d.context.thinkingLevel));
-      }
-
       messagesLoaded = true;
       if (showLoading) setLoading(false);
-      if (!includeState) return null;
-
-      try {
-        const runId = promptRunIdRef.current;
-        const usageRequestId = ++contextUsageRequestIdRef.current;
-        const stateRes = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`);
-        if (!stateRes.ok) throw new Error(`HTTP ${stateRes.status}`);
-        const agentState = await stateRes.json() as { running: boolean; state?: AgentStateResponse };
-        if (sessionIdRef.current !== sid) return null;
-
-        const liveState = agentState.state;
-        syncLiveModel(liveState);
-        if (liveState) {
-          applyLiveUsage(liveState, sid, runId, usageRequestId);
-          if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt ?? null);
-          if (liveState.extensionStatuses !== undefined) setExtensionStatuses(liveState.extensionStatuses ?? []);
-          if (liveState.extensionWidgets !== undefined) setExtensionWidgets(liveState.extensionWidgets ?? []);
-          if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
-          if (liveState.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(liveState.autoCompactionEnabled ?? true);
-        } else if (!agentState.running) {
-          setQueuedMessages({ steering: [], followUp: [] });
-        }
-        return agentState;
-      } catch (e) {
-        console.error("Failed to load agent state:", e);
-        return null;
-      }
+      return null;
     } catch (e) {
       setError(String(e));
       return "error";
@@ -846,7 +817,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (loadFlightsRef.current.get(flightKey) === flight) loadFlightsRef.current.delete(flightKey);
     });
     return await flight;
-  }, [applyLiveUsage, setToolPresetState, syncLiveModel]);
+  }, [setToolPresetState]);
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, before?: string | null, options?: { tail?: number; signal?: AbortSignal }) => {
     try {
@@ -994,21 +965,32 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [isNew, newSessionCwd, toolPreset]);
 
+  const ensureEventsConnected = useCallback((sid: string) => {
+    if (eventStreamReleasedRef.current && sessionIdRef.current === sid) {
+      eventStreamReleasedRef.current = false;
+      setEventStreamReattachCount((count) => count + 1);
+    }
+    return eventConnectionRef.current!.ensureConnected(sid);
+  }, []);
+
   // Opening the System or Tools panel may initialize an otherwise dormant
   // session. This is deliberately a non-prompt command: it creates no message
   // or model run, but lets users inspect the exact prompt before sending one.
   const loadSystemInfo = useCallback(async () => {
     const sid = sessionIdRef.current ?? await ensureNewSession();
     if (!sid) return;
+    // The explicit command may need to show a dialog as it starts the runtime.
+    // Wait for the transport, not for attachment.
+    await ensureEventsConnected(sid);
 
     const [state] = await Promise.all([
       sendAgentCommand<AgentStateResponse>(sid, { type: "get_state" }),
       loadTools(sid),
     ]);
-    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || !state) return;
     syncLiveModel(state);
     setSystemPrompt(state.systemPrompt ?? "");
-  }, [ensureNewSession, loadTools, syncLiveModel]);
+  }, [ensureEventsConnected, ensureNewSession, loadTools, syncLiveModel]);
 
   const replaceSlashCommands = useCallback((commands: SlashCommandInfo[]) => {
     slashCommandsRef.current = commands;
@@ -1035,6 +1017,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       setSlashCommandsLoading(true);
       try {
+        await ensureEventsConnected(sid);
         const data = await sendAgentCommand<SlashCommandsResponse>(sid, { type: "get_commands" });
         const commands = data?.commands ?? [];
         if (current()) replaceSlashCommands(commands);
@@ -1054,7 +1037,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
     load.then(settle, settle);
     return load;
-  }, [ensureNewSession, replaceSlashCommands]);
+  }, [ensureEventsConnected, ensureNewSession, replaceSlashCommands]);
 
   const loadSlashCommands = useCallback(async () => (await requestSlashCommands()) ?? [], [requestSlashCommands]);
 
@@ -1083,17 +1066,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     eventConnectionRef.current?.close();
   }, []);
 
-  const ensureEventsConnected = useCallback((sid: string) => (
-    eventConnectionRef.current!.ensureConnected(sid)
-  ), []);
-
   const maintainEventsConnected = useCallback((sid: string) => {
     eventConnectionRef.current!.maintain(sid);
   }, []);
 
-  // Keep the selected session's stream open even while its agent is idle. The
-  // session itself stays alive on the page's lease (below), which expires if
-  // the browser disappears.
+  // Observe the selected session even while cold. This stream outlives any
+  // one runtime and does not keep an idle runtime alive.
   useEffect(() => {
     const sid = session?.id;
     if (!sid) return;
@@ -1110,10 +1088,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
   }, [maintainEventsConnected, session?.id]);
 
-  // One lease request (holdSessionLivenessLease()): it keeps the session alive
-  // and reports what is under way there (SessionLeaseReply). A reply that does
-  // not come within SESSION_LEASE_TIMEOUT_MS, or no network, is "unanswered";
-  // an error reply is null.
+  // A lease request only probes activity. A timeout or loss of network is
+  // "unanswered"; an error reply is null.
   const requestLease = useCallback((sid: string): Promise<SessionLeaseOutcome> => {
     const pending = leaseRequestRef.current;
     if (pending?.sid === sid) return pending.promise;
@@ -1386,14 +1362,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), EVENT_STREAM_IDLE_GRACE_MS);
   }, [cancelEventStreamGrace, closeEvents, syncLiveModel]);
 
-  const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId = promptRunIdRef.current) => {
+  const finishPromptWithoutStream = useCallback(async (
+    sid: string | null = sessionIdRef.current,
+    runId = promptRunIdRef.current,
+    stillCurrent: () => boolean = () => true,
+  ) => {
     // Bail out before loadSession too: a stale finish for a previous run
     // must not overwrite the messages of the run currently streaming.
-    if (promptRunIdRef.current !== runId) return;
+    if (promptRunIdRef.current !== runId || !stillCurrent()) return;
     try {
       if (sid) await loadSession(sid);
     } finally {
-      if (promptRunIdRef.current !== runId) return;
+      if (promptRunIdRef.current !== runId || !stillCurrent()) return;
       const promptWasPending = rpcPromptPendingRef.current;
       const agentWasActive = sdkAgentActiveRef.current;
       rpcPromptPendingRef.current = false;
@@ -1409,21 +1389,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [loadSession, notifyPromptStage, onAgentEnd, scheduleEventStreamClose, settleUiStage]);
 
-  const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
+  const waitForPromptSettlement = useCallback(async (sid: string, runId = promptRunIdRef.current) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
     const startedAt = Date.now();
 
-    while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
-      if (runId !== undefined && promptRunIdRef.current !== runId) return;
+    const isSameRun = () => sessionHookMountedRef.current && sessionIdRef.current === sid && promptRunIdRef.current === runId;
+    while (isSameRun() && agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
+      const attachment = runtimeAttachmentRef.current;
+      const activity = liveEventVersionsRef.current.activity;
+      const isCurrent = () => isSameRun() && runtimeAttachmentRef.current === attachment
+        && liveEventVersionsRef.current.activity === activity && submittingPromptRef.current === null;
       try {
         const res = await fetch(agentStatusUrl(sid));
         if (res.ok) {
           const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
           const state = data.state;
-          syncLiveModel(state);
-          if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
-            await finishPromptWithoutStream(sid, runId);
-            return;
+          if (isCurrent() && (!data.running || !state || (!state.isStreaming && !state.isPromptRunning && !state.isCompacting))) {
+            await finishPromptWithoutStream(sid, runId, isCurrent);
+            if (isCurrent()) return;
           }
         }
       } catch {
@@ -1431,7 +1414,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       await delay(PROMPT_SETTLE_POLL_MS);
     }
-  }, [finishPromptWithoutStream, syncLiveModel]);
+  }, [finishPromptWithoutStream]);
 
   const waitForBashSettlement = useCallback(async (sid: string) => {
     const recoveryId = bashRecoveryIdRef.current + 1;
@@ -1447,7 +1430,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const res = await fetch(agentStatusUrl(sid));
         if (!res.ok) continue;
         const data = await res.json() as { state?: AgentStateResponse };
-        syncLiveModel(data.state);
+        if (bashRecoveryIdRef.current !== recoveryId || sessionIdRef.current !== sid) return;
         if (data.state?.isBashRunning) continue;
 
         await loadSession(sid);
@@ -1460,7 +1443,67 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // Keep polling while the page is mounted; network recovery is transparent.
       }
     }
-  }, [loadSession, syncLiveModel]);
+  }, [loadSession]);
+
+  // This is a read of a published runtime, not a command to start or retain it.
+  // The stream supplies the pending UI requests themselves; a state read only
+  // fills in the fields that aren't replayed (e.g. statuses or a slash command
+  // in progress). Later events win over stale fields in the HTTP response.
+  const refreshObservedAgentState = useCallback(async (sid: string, recoverActivity = false) => {
+    const attachment = runtimeAttachmentRef.current;
+    const versions = { ...liveEventVersionsRef.current };
+    const runId = promptRunIdRef.current;
+    const requestId = ++liveSnapshotRequestRef.current;
+    const usageRequestId = ++contextUsageRequestIdRef.current;
+    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
+      && runtimeAttachmentRef.current === attachment && promptRunIdRef.current === runId
+      && liveSnapshotRequestRef.current === requestId;
+    try {
+      const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
+      if (!res.ok) return;
+      const { state } = await res.json() as { state?: AgentStateResponse };
+      if (!state || !isCurrent()) return;
+      const latest = liveEventVersionsRef.current;
+      syncLiveModel(state);
+      applyLiveUsage(state, sid, runId, usageRequestId);
+      if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
+      if (versions.statuses === latest.statuses && state.extensionStatuses !== undefined) {
+        setExtensionStatuses(state.extensionStatuses ?? []);
+      }
+      if (versions.widgets === latest.widgets && state.extensionWidgets !== undefined) {
+        setExtensionWidgets(state.extensionWidgets ?? []);
+      }
+      if (versions.queue === latest.queue && state.queuedMessages !== undefined) {
+        setQueuedMessages(normalizeQueuedMessages(state.queuedMessages));
+      }
+      if (state.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(state.autoCompactionEnabled);
+      if (!recoverActivity || versions.activity !== latest.activity) return;
+
+      if (state.isCompacting !== undefined) setIsCompacting(state.isCompacting);
+      if (state.isBashRunning && !bashRunningRef.current) {
+        bashRunningRef.current = true;
+        setBashRunning(true);
+        void waitForBashSettlement(sid);
+      }
+      if (submittingPromptRef.current !== null) return;
+      if (state.isStreaming || state.isPromptRunning) {
+        if (!agentRunningRef.current || (state.isStreaming && !sdkAgentActiveRef.current)) {
+          setAgentPhase(state.isStreaming ? { kind: "waiting_model" } : { kind: "running_command" });
+          dispatch({ type: "resume" });
+        }
+        sdkAgentActiveRef.current = Boolean(state.isStreaming);
+        rpcPromptPendingRef.current = Boolean(state.isPromptRunning);
+        agentRunningRef.current = true;
+        setAgentRunning(true);
+        if (!state.isStreaming && state.isPromptRunning) void waitForPromptSettlement(sid, runId);
+      } else if (agentRunningRef.current && !state.isCompacting) {
+        void finishPromptWithoutStream(sid, runId, () => isCurrent()
+          && liveEventVersionsRef.current.activity === versions.activity);
+      }
+    } catch {
+      // Stream events and later status reads can recover without starting anything.
+    }
+  }, [applyLiveUsage, dispatch, finishPromptWithoutStream, syncLiveModel, waitForBashSettlement, waitForPromptSettlement]);
 
   // Reconcile client streaming state with the server. When SSE events are
   // missed (network drop, mobile tab backgrounded, half-open connection),
@@ -1471,6 +1514,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!agentRunningRef.current || sessionIdRef.current !== sid) return;
     const runId = promptRunIdRef.current;
     const usageRequestId = ++contextUsageRequestIdRef.current;
+    const attachment = runtimeAttachmentRef.current;
+    const versions = { ...liveEventVersionsRef.current };
     try {
       const res = await fetch(agentStatusUrl(sid));
       if (!res.ok) return;
@@ -1478,16 +1523,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // A slow response can straddle a run boundary (previous run finished
       // and the user already started the next one while this request was in
       // flight) — everything in it is stale, drop it.
-      if (sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
+      if (sessionIdRef.current !== sid || promptRunIdRef.current !== runId || runtimeAttachmentRef.current !== attachment) return;
       const state = data.state;
       applyLiveUsage(state, sid, runId, usageRequestId);
       syncLiveModel(state);
-      // Mirror compaction state unconditionally: a missed compaction_end
-      // would otherwise leave the "Stop compaction" UI stuck. No state
-      // (wrapper destroyed) means nothing is compacting.
+      const latest = liveEventVersionsRef.current;
+      if (latest.queue === versions.queue) setQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
+      if (versions.activity !== latest.activity) return;
+      // A missed compaction_end would otherwise leave "Stop compaction" stuck.
       setIsCompacting(state?.isCompacting ?? false);
       setAutoCompactionEnabled(state?.autoCompactionEnabled ?? true);
-      setQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
+      if (submittingPromptRef.current !== null) return;
       const busy = data.running && state
         && (state.isStreaming || state.isPromptRunning || state.isCompacting);
       if (busy) {
@@ -1496,23 +1542,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return;
       }
       if (!agentRunningRef.current) return;
-      if (state) {
-        if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
-        if (state.extensionWidgets !== undefined) setExtensionWidgets(state.extensionWidgets ?? []);
-        // The poll leaves the prompt out: read the one the run ended with once, as agent_end does.
-        fetch(`/api/agent/${encodeURIComponent(sid)}`)
-          .then((r) => r.ok ? r.json() : null)
-          .then((d: { state?: AgentStateResponse } | null) => {
-            if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
-            if (d.state?.systemPrompt !== undefined) setSystemPrompt(d.state.systemPrompt ?? null);
-          })
-          .catch(() => {});
-      }
-      await finishPromptWithoutStream(sid, runId);
+      if (state) void refreshObservedAgentState(sid);
+      await finishPromptWithoutStream(sid, runId, () => runtimeAttachmentRef.current === attachment
+        && liveEventVersionsRef.current.activity === versions.activity);
     } catch {
       // Network still down — the next poll / visibility / online tick retries.
     }
-  }, [applyLiveUsage, finishPromptWithoutStream, syncLiveModel]);
+  }, [applyLiveUsage, finishPromptWithoutStream, refreshObservedAgentState, syncLiveModel]);
 
   // Recovery net for missed SSE events: while the agent is running, verify
   // against the server periodically and whenever the tab returns to the
@@ -1545,16 +1581,62 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleAgentEvent = useCallback((event: AgentEvent) => {
     switch (event.type) {
       case "connected": {
-        dispatch({ type: "end" });
-        if (Array.isArray(event.pendingExtensionUiIds)) {
+        const sid = sessionIdRef.current;
+        if (!sid || (typeof event.sessionId === "string" && event.sessionId !== sid)) break;
+        const previous = runtimeAttachmentRef.current;
+        const attached = event.runtimeAttached !== false;
+        runtimeAttachmentRef.current = { attached };
+        contextUsageAppliedIdRef.current = contextUsageRequestIdRef.current;
+        setActiveToolResults(new Map());
+        if (attached && Array.isArray(event.pendingExtensionUiIds)) {
           // The server replays what it still holds right after this event.
           const pending = new Set(event.pendingExtensionUiIds as string[]);
           setExtensionDialogs((queue) => retainExtensionUiRequests(queue, pending));
           setExtensionCustomUis((queue) => retainExtensionUiRequests(queue, pending));
         }
-        if (Array.isArray(event.pendingAskUserIds)) {
+        if (attached && Array.isArray(event.pendingAskUserIds)) {
           const pending = new Set(event.pendingAskUserIds as string[]);
           setAskUserRequests((queue) => retainExtensionUiRequests(queue, pending));
+        }
+        if (!attached) {
+          // The transport stays open for the next source. Only live fields
+          // belong to the detached source; keep the saved transcript and any
+          // optimistic prompt that is still being submitted.
+          setExtensionDialogs([]);
+          setExtensionCustomUis([]);
+          setAskUserRequests([]);
+          setExtensionStatuses([]);
+          setExtensionWidgets([]);
+          setQueuedMessages(normalizeQueuedMessages());
+          setSystemPrompt(null);
+          setLiveModel(null);
+          setLiveThinkingLevel(null);
+          setAutoCompactionEnabled(true);
+          setIsCompacting(false);
+          setContextUsage(null);
+          onSystemToolsChange?.(null);
+          if (previous?.attached) clearSlashCommands();
+          if (submittingPromptRef.current === null) {
+            sdkAgentActiveRef.current = false;
+            rpcPromptPendingRef.current = false;
+            optimisticUserMessageKeyRef.current = null;
+            settleUiStage();
+            if (previous?.attached && isNew && !newSessionPromotedRef.current && !submittingBashRef.current) {
+              // A prepared, unsaved composer has no transcript to reopen by id.
+              // Let the next explicit action prepare a fresh runtime instead.
+              sessionIdRef.current = null;
+              closeEvents();
+            } else if (previous) {
+              void loadSession(sid);
+            }
+          }
+          if (previous?.attached && bashRunningRef.current && !submittingBashRef.current) {
+            bashRecoveryIdRef.current += 1;
+            bashRunningRef.current = false;
+            setBashRunning(false);
+            setPendingBash(null);
+          }
+          break;
         }
         if (event.isStreaming === true) {
           cancelEventStreamGrace();
@@ -1562,13 +1644,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           agentRunningRef.current = true;
           setAgentRunning(true);
           setAgentPhase({ kind: "waiting_model" });
+          dispatch({ type: "start" });
+        } else if (submittingPromptRef.current === null) {
+          dispatch({ type: "end" });
         }
-        // Opening the stream is what resumes an idle-reaped session, so the
-        // mount's state read may have found no runtime and no usage to show.
-        if (sessionIdRef.current) void refreshContextUsage(sessionIdRef.current);
+        void refreshObservedAgentState(sid, true);
         break;
       }
       case "agent_start":
+        liveEventVersionsRef.current.activity += 1;
         cancelEventStreamGrace();
         sdkAgentActiveRef.current = true;
         agentRunningRef.current = true;
@@ -1581,6 +1665,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         dispatch({ type: "start" });
         break;
       case "agent_end":
+        liveEventVersionsRef.current.activity += 1;
         // One logical prompt can emit multiple agent_end events before retrying,
         // compacting, or continuing messages queued by extension handlers.
         // Keep the stream open until prompt_done/agent_settled and the idle grace.
@@ -1590,26 +1675,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         dispatch({ type: "end" });
         if (sessionIdRef.current) {
           const sid = sessionIdRef.current;
-          const runId = promptRunIdRef.current;
-          const usageRequestId = ++contextUsageRequestIdRef.current;
-          loadSession(sid);
-          fetch(`/api/agent/${encodeURIComponent(sid)}`)
-            .then((r) => r.ok ? r.json() : null)
-            .then((d: { state?: AgentStateResponse } | null) => {
-              if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
-              syncLiveModel(d.state);
-              applyLiveUsage(d.state, sid, runId, usageRequestId);
-              if (d.state?.systemPrompt !== undefined) setSystemPrompt(d.state.systemPrompt ?? null);
-              if (d.state?.extensionStatuses !== undefined) setExtensionStatuses(d.state.extensionStatuses ?? []);
-              if (d.state?.extensionWidgets !== undefined) setExtensionWidgets(d.state.extensionWidgets ?? []);
-              // Aborted turns can leave messages queued in pi (delivered with the
-              // next turn); dead wrapper (no state) means the queue is gone.
-              setQueuedMessages(normalizeQueuedMessages(d.state?.queuedMessages));
-            })
-            .catch(() => {});
+          void loadSession(sid);
+          void refreshObservedAgentState(sid);
         }
         break;
       case "agent_settled": {
+        liveEventVersionsRef.current.activity += 1;
         const agentWasActive = sdkAgentActiveRef.current;
         sdkAgentActiveRef.current = false;
         if (!agentWasActive || rpcPromptPendingRef.current) break;
@@ -1626,6 +1697,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       case "prompt_done":
         {
+          liveEventVersionsRef.current.activity += 1;
           const runId = promptRunIdRef.current;
           const promptWasPending = rpcPromptPendingRef.current;
           rpcPromptPendingRef.current = false;
@@ -1802,6 +1874,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "queue_update":
+        liveEventVersionsRef.current.queue += 1;
         setQueuedMessages({
           steering: [...((event.steering as string[] | undefined) ?? [])],
           followUp: [...((event.followUp as string[] | undefined) ?? [])],
@@ -1815,12 +1888,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       case "auto_compaction_start":
       case "compaction_start":
+        liveEventVersionsRef.current.activity += 1;
         setIsCompacting(true);
         setCompactError(null);
         setCompactResult(null);
         break;
       case "auto_compaction_end":
       case "compaction_end":
+        liveEventVersionsRef.current.activity += 1;
         setIsCompacting(false);
         if (event.errorMessage) {
           setCompactError(event.errorMessage as string);
@@ -1831,6 +1906,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         break;
       case "extension_ui_request":
+        if (event.method === "setStatus") liveEventVersionsRef.current.statuses += 1;
+        if (event.method === "setWidget") liveEventVersionsRef.current.widgets += 1;
         handleExtensionUiRequest(event as ExtensionUiRequest);
         break;
       case "extension_ui_closed":
@@ -1848,7 +1925,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setAskUserRequests((queue) => removeExtensionUiRequest(queue, event.id as string));
         break;
     }
-  }, [addNotice, applyLiveUsage, cancelEventStreamGrace, dispatch, handleExtensionUiRequest, loadSession, notifyPromptStage, onAgentEnd, onAttentionNeeded, onToolEnd, refreshContextUsage, scheduleEventStreamClose, scrollToBottom, settleUiStage, syncLiveModel]);
+  }, [addNotice, cancelEventStreamGrace, clearSlashCommands, closeEvents, dispatch, handleExtensionUiRequest, isNew, loadSession, notifyPromptStage, onAgentEnd, onAttentionNeeded, onSystemToolsChange, onToolEnd, refreshContextUsage, refreshObservedAgentState, scheduleEventStreamClose, scrollToBottom, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
@@ -1898,6 +1975,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setMessages((prev) => [...prev, userMsg]);
     optimisticUserMessageKeyRef.current = userMessageKey(userMsg);
     promptRunIdRef.current = promptRunId;
+    submittingPromptRef.current = promptRunId;
     agentRunningRef.current = true;
     setAgentRunning(true);
     setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : { kind: "waiting_model" });
@@ -1954,6 +2032,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         void waitForPromptSettlement(sentSessionId, promptRunId);
       }
     } catch (e) {
+      if (submittingPromptRef.current === promptRunId) submittingPromptRef.current = null;
       console.error("Failed to send message:", e);
       const definitivelyRejected = !promptRequestStarted || isPromptRejectedError(e);
       // A transport/proxy failure after dispatch is ambiguous: the server may
@@ -1985,18 +2064,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setAgentRunning(false);
       setAgentPhase(null);
       dispatch({ type: "end" });
+    } finally {
+      if (submittingPromptRef.current === promptRunId) submittingPromptRef.current = null;
     }
   }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, reconcileAgentState, restoreSubmission, editEntryId, setEdit]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (agentRunningRef.current || bashRunningRef.current) return;
     const inputText = `${excludeFromContext ? "!!" : "!"}${command}`;
+    submittingBashRef.current = true;
     bashRunningRef.current = true;
     setPendingBash({ command, excludeFromContext });
     setBashRunning(true);
     try {
       const sid = sessionIdRef.current ?? session?.id ?? await ensureNewSession();
       if (!sid) throw new Error("Unable to create a session for the shell command");
+      await ensureEventsConnected(sid);
       await sendAgentCommand(sid, {
         type: "bash",
         command,
@@ -2009,11 +2092,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
       restoreSubmission(inputText, undefined, composerDraftKey);
     } finally {
+      submittingBashRef.current = false;
       bashRunningRef.current = false;
       setPendingBash(null);
       setBashRunning(false);
     }
-  }, [addNotice, composerDraftKey, ensureNewSession, loadSession, promoteNewSession, restoreSubmission, session]);
+  }, [addNotice, composerDraftKey, ensureEventsConnected, ensureNewSession, loadSession, promoteNewSession, restoreSubmission, session]);
   executeBashRef.current = executeBash;
 
   const handleAbort = useCallback(async () => {
@@ -2134,12 +2218,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
       // A failed response can still follow a server-side write (for example, a
       // dropped connection), so let the session file settle the displayed model.
-      await loadSession(sid, false, true);
+      await Promise.all([loadSession(sid), refreshObservedAgentState(sid)]);
     } finally {
       modelSwitchPendingRef.current = false;
       setModelSwitching(false);
     }
-  }, [addNotice, currentModelOverride, isNew, loadSession, setNewSessionModel]);
+  }, [addNotice, currentModelOverride, isNew, loadSession, refreshObservedAgentState, setNewSessionModel]);
 
   const handleCompact = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -2310,8 +2394,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
         case "auto-compact": {
           if (!sid) return complete({ handled: true, error: "No active session" });
-          // Read the live wrapper (this POST starts it if idle) so the toggle
-          // follows settings.json, not the React default of `true`.
+          // Resolve the runtime's settings.json default, not the React default.
+          await ensureEventsConnected(sid);
           const liveState = await sendAgentCommand<AgentStateResponse>(sid, { type: "get_state" });
           const nextEnabled = !(liveState?.autoCompactionEnabled ?? true);
           await sendAgentCommand(sid, {
@@ -2329,9 +2413,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
         case "reload": {
           if (!sid) return complete({ handled: true, error: "No active session to reload" });
+          await ensureEventsConnected(sid);
           await sendAgentCommand(sid, { type: "reload" });
           await Promise.all([
-            loadSession(sid, false, true),
+            loadSession(sid),
+            refreshObservedAgentState(sid),
             loadTools(sid),
             loadSlashCommands(),
             loadModels(),
@@ -2349,6 +2435,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
         case "session": {
           if (!sid) return complete({ handled: true, error: "No active session" });
+          await ensureEventsConnected(sid);
           const stats = await sendAgentCommand<SessionStatsInfo>(sid, { type: "get_session_stats" });
           if (stats) {
             setSessionStatsOverride(stats);
@@ -2373,6 +2460,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
         case "copy": {
           if (!sid) return complete({ handled: true, error: "No active session" });
+          await ensureEventsConnected(sid);
           const data = await sendAgentCommand<LastAssistantTextResponse>(sid, { type: "get_last_assistant_text" });
           const textToCopy = data?.text ?? "";
           if (!textToCopy) return complete({ handled: true, error: "No assistant message to copy" });
@@ -2405,7 +2493,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       if (commandName === "compact") setIsCompacting(false);
     }
-  }, [activeLeafId, addNotice, ensureNewSession, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, promoteNewSession, onOpenSettings, onSessionForked, onSessionStatsPanelOpen, slashCommandsForMcp]);
+  }, [activeLeafId, addNotice, ensureEventsConnected, ensureNewSession, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, promoteNewSession, onOpenSettings, onSessionForked, onSessionStatsPanelOpen, refreshObservedAgentState, slashCommandsForMcp]);
 
   // Let AgentSession.prompt decide atomically whether to queue against the
   // current run or start a new turn if it settled while the request was in
@@ -2542,6 +2630,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return;
     }
     try {
+      await ensureEventsConnected(sid);
       // Omitting toolNames retracts the session's pin so it follows the configured
       // defaults again; the server rebuilds the session to resolve them.
       const result = await sendAgentCommand<{ sessionId?: string; recreated?: boolean }>(sid, {
@@ -2550,35 +2639,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
       sessionToolsPinnedRef.current = toolNames !== undefined;
       const activeSessionId = result?.sessionId ?? sid;
-      if (activeSessionId !== sid || result?.recreated) {
+      // Replacing a runtime for the same ID is a snapshot on the current
+      // stream. A new ID (an unsaved composer) needs a different stream.
+      if (activeSessionId !== sid) {
         cancelEventStreamGrace();
         closeEvents();
-        // The old wrapper cancels its pending extension UI only after its stream has
-        // closed, so those close events never arrive; drop the requests here instead
-        // of leaving them queued in front of the new wrapper's.
-        setExtensionDialogs([]);
-        setExtensionCustomUis([]);
-        setAskUserRequests([]);
         sessionIdRef.current = activeSessionId;
-        if (result?.recreated && sessionPropIdRef.current === activeSessionId) {
-          maintainEventsConnected(activeSessionId);
-        }
+        await ensureEventsConnected(activeSessionId);
       }
       clearSlashCommands();
-      setExtensionStatuses([]);
-      setExtensionWidgets([]);
-      const [state] = await Promise.all([
-        sendAgentCommand<AgentStateResponse>(activeSessionId, { type: "get_state" }),
-        loadTools(activeSessionId),
-      ]);
-      if (sessionHookMountedRef.current && sessionIdRef.current === activeSessionId) {
-        setSystemPrompt(state.systemPrompt ?? "");
-        syncLiveModel(state);
-      }
+      await Promise.all([refreshObservedAgentState(activeSessionId), loadTools(activeSessionId)]);
     } catch (e) {
       console.error("Failed to set tools:", e);
     }
-  }, [cancelEventStreamGrace, clearSlashCommands, closeEvents, loadTools, maintainEventsConnected, setToolPresetState, syncLiveModel]);
+  }, [cancelEventStreamGrace, clearSlashCommands, closeEvents, ensureEventsConnected, loadTools, refreshObservedAgentState, setToolPresetState]);
 
   const scrollToMessage = useCallback((element: HTMLElement, viewportOffset = 16) => {
     const container = scrollContainerRef.current;
@@ -2647,79 +2721,34 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [scrollToBottom]);
 
-  // What a session read with its state (`loadSession(…, includeState)`) says is
-  // under way on the server: a run or command, a `!` command, a compaction. The
-  // mount and a hidden page's return show it the same way.
-  const applyLoadedAgentState = useCallback((sid: string, loadedAgentState: unknown) => {
-    const agentState = loadedAgentState as { running: boolean; state?: AgentStateResponse } | null;
-    if (agentState?.running) {
-      loadTools(sid);
-      if (agentState.state?.isStreaming || agentState.state?.isPromptRunning) {
-        sdkAgentActiveRef.current = Boolean(agentState.state.isStreaming);
-        rpcPromptPendingRef.current = Boolean(agentState.state.isPromptRunning);
-        agentRunningRef.current = true;
-        setAgentRunning(true);
-        setAgentPhase(agentState.state.isStreaming ? { kind: "waiting_model" } : { kind: "running_command" });
-        dispatch({ type: "resume" });
-        if (!agentState.state.isStreaming && agentState.state.isPromptRunning) {
-          void waitForPromptSettlement(sid);
-        }
-      }
-      if (agentState.state?.isBashRunning) {
-        bashRunningRef.current = true;
-        setBashRunning(true);
-        void waitForBashSettlement(sid);
-      }
-    }
-    if (agentState?.state) {
-      if (agentState.state.isCompacting !== undefined) setIsCompacting(agentState.state.isCompacting);
-      if (agentState.state.systemPrompt !== undefined) setSystemPrompt(agentState.state.systemPrompt ?? null);
-      if (agentState.state.extensionStatuses !== undefined) setExtensionStatuses(agentState.state.extensionStatuses ?? []);
-      if (agentState.state.extensionWidgets !== undefined) setExtensionWidgets(agentState.state.extensionWidgets ?? []);
-      if (agentState.state.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(agentState.state.queuedMessages));
-    }
-  }, [dispatch, loadTools, waitForBashSettlement, waitForPromptSettlement]);
-
-  // Open a released stream again and read what it missed (a run another tab, a
-  // device or an extension started or finished, statuses), shown as the mount
-  // shows it. `connected` resumes a streaming run and replays pending extension
-  // dialogs, so their completion and attention notifications reach the page as
-  // if it had never let go. Nothing is resent.
+  // Open a released stream again and read the transcript it may have missed.
+  // The next connected snapshot restores live state and replays pending dialogs.
+  // Nothing is resent and a cold runtime is not restarted.
   reattachEventStreamRef.current = (sid: string) => {
     if (!eventStreamReleasedRef.current) return;
     eventStreamReleasedRef.current = false;
     setEventStreamReattachCount((count) => count + 1);
     if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || sessionPropIdRef.current !== sid) return;
     maintainEventsConnected(sid);
-    void loadSession(sid, false, true).then((loadedAgentState) => {
-      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
-      applyLoadedAgentState(sid, loadedAgentState);
-    });
+    void loadSession(sid);
   };
 
-  // The page keeps its selected session alive with a lease of its own, renewed
-  // every SESSION_LEASE_RENEW_INTERVAL_MS whether or not it holds the event
-  // stream: a hidden page lets go of the stream (#1283), not of the session, so
-  // the idle wrapper and an extension's timer in it live on. A released page
-  // reads each reply and opens the stream again as soon as something is under
-  // way (sessionLeaseShowsActivity()); one that comes back opens it at once. A
-  // dead stream is the connection's heartbeat watchdog's to notice.
+  // Only a hidden page that released its stream needs to probe for new activity.
+  // A visible page stays subscribed and a returning page reconnects at once.
   useEffect(() => {
     const sid = session?.id;
     if (!sid) return;
     let disposed = false;
-    const renew = async () => {
+    const probeReleasedStream = async () => {
+      if (!eventStreamReleasedRef.current || document.visibilityState !== "hidden") return;
       const reply = await requestLease(sid);
       if (disposed || document.visibilityState !== "hidden") return;
       if (sessionLeaseShowsActivity(reply)) reattachEventStreamRef.current(sid);
     };
-    void renew();
-    const interval = setInterval(() => void renew(), SESSION_LEASE_RENEW_INTERVAL_MS);
+    const interval = setInterval(() => void probeReleasedStream(), HIDDEN_SESSION_PROBE_INTERVAL_MS);
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
       reattachEventStreamRef.current(sid);
-      // A frozen background page renewed nothing; coming back renews at once.
-      void renew();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
@@ -2768,12 +2797,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setError(null);
         setLoading(false);
       }
-      loadSession(session.id, !cached, true, { force: true }).then((loadedAgentState) => {
-        applyLoadedAgentState(session.id, loadedAgentState);
-      });
+      void loadSession(session.id, !cached, { force: true });
     }
     return () => {
       sessionHookMountedRef.current = false;
+      liveSnapshotRequestRef.current += 1;
       const abandonedDraftKey = isNew ? newSessionDraftKey : null;
       if (abandonedDraftKey) {
         queueMicrotask(() => {

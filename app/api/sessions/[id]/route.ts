@@ -8,16 +8,22 @@ import {
   invalidateSessionListCache,
   invalidateSessionManagerCache,
   buildSessionContext,
+  buildIndexedSessionContext,
+  buildIndexedSessionTree,
 } from "@/lib/session-reader";
-import { getRpcSession } from "@/lib/rpc-manager";
+import { getRpcSession, getRpcSessionLeafIdOnDisk, getSdkRpcSession } from "@/lib/rpc-manager";
 import { projectTreeForResponse, toSummaryTree } from "@/lib/project-tree";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { computeSessionStats } from "@/lib/session-stats";
 import { startServerPerf } from "@/lib/perf";
 import { computeSessionRevision } from "@/lib/session-revision";
 import type { SessionEntry } from "@/lib/types";
-import { readSubagentRun, readSubagentSessionResources } from "@/lib/subagents";
-import { readSessionToolSelection } from "@/lib/session-tool-selection";
+import {
+  readSubagentRun, readSubagentSessionResources,
+  SUBAGENT_META_TYPE, SUBAGENT_RESULT_TYPE, SUBAGENT_STATUS_TYPE,
+} from "@/lib/subagents";
+import { readSessionToolSelection, TOOL_SELECTION_TYPE } from "@/lib/session-tool-selection";
+import { readIndexedSubagentEntry, readIndexedToolSelectionEntry, withIndexedTranscript } from "@/lib/transcript-index";
 import { jsonResponse } from "@/lib/json-response";
 import { deleteSessions } from "@/lib/session-delete";
 import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
@@ -39,93 +45,111 @@ export async function GET(
     // stays stale. Only probe on ?force=1 (session mount / page refresh): two
     // processes writing one JSONL is unsupported, so post-turn reads must not
     // scan disk. Eviction is idle-only; mid-run the wrapper owns the write path.
-    let liveWrapper = rpc?.isAlive() ? rpc : undefined;
-    let wrapperRebuilt = false;
-    if (force && liveWrapper?.evictIfDiskAhead()) {
-      wrapperRebuilt = true;
-      liveWrapper = undefined;
-    }
-    const liveRpc = liveWrapper;
-    const resolvedPath = liveRpc ? null : await resolveSessionPath(id);
-    if (!liveRpc && !resolvedPath) {
-      return NextResponse.json({ error: "Session not found" }, { status: 404 });
-    }
-
-    const sm = liveRpc?.inner.sessionManager ?? openSessionManager(resolvedPath!);
-    perf?.span("open");
-    const filePath = liveRpc?.sessionFile || sm.getSessionFile() || resolvedPath || "";
-    const entries = sm.getEntries();
-    const leafId = sm.getLeafId();
-    const summaryTree = searchParams.get("tree") === "summary";
-    const tree = summaryTree
-      ? toSummaryTree(projectTreeForResponse(sm.getTree()))
-      : projectTreeForResponse(sm.getTree());
-    perf?.span("tree");
-    const deferThinking = searchParams.has("deferThinking");
-    const deferToolResultImages = searchParams.has("deferMedia");
+    const wrapperRebuilt = Boolean(force && rpc?.isAlive() && rpc.evictIfDiskAhead());
+    const sdk = !wrapperRebuilt ? getSdkRpcSession(id) : undefined;
+    const liveSdk = sdk?.isAlive() ? sdk : undefined;
+    const liveRpc = !wrapperRebuilt && rpc?.isAlive() ? rpc : undefined;
+    const filePath = rpc?.sessionFile || await resolveSessionPath(id) || "";
+    const summaryTree = !liveSdk || searchParams.get("tree") === "summary";
     const rawTail = Number(searchParams.get("tail"));
-    const tail = Number.isFinite(rawTail) && rawTail > 0 ? Math.min(rawTail, 1000) : 50;
-    // pi's showCacheMissNotices (#1265): cache, cost and provider notices on the messages they follow.
-    const transcriptNotices = readSessionTranscriptNotices({
-      entries: entries as unknown as SessionEntry[],
-      cwd: sm.getHeader()?.cwd ?? "",
-      leafId: leafId,
-      models: liveRpc?.inner.modelRuntime,
-    });
-    const context = attachTranscriptNotices(buildSessionContext(entries as never, leafId, {
-      deferThinking,
-      deferToolResultImages,
-      tail,
-      sessionId: id, // local: lazy URLs for historical tool-result images
-    }), transcriptNotices);
-    perf?.span("context");
-    const totalActiveMs = computeSessionTotalActiveMs(entries);
-    // Cumulative usage over ALL entries, including history compacted away —
-    // the same aggregation the SDK's getSessionStats() uses. Lets the client
-    // keep monotonic token/cost counters across compaction and page reloads.
-    const stats = computeSessionStats(entries as unknown as SessionEntry[]);
-    perf?.span("stats");
-    // Opaque freshness token for the session view cache. Derived from the
-    // disk fingerprint and the actual read source; null tells the client the
-    // snapshot is unstable and must not be cached as fresh.
-    const latestEntry = entries[entries.length - 1] as { id?: string } | undefined;
-    const snapshotRevision = computeSessionRevision({
-      filePath,
-      // The notices switch changes the messages without touching the file.
-      sourceId: `${liveRpc ? `runtime:${String(liveRpc.inner.sessionId)}` : "disk"}${transcriptNotices ? "+notices" : ""}`,
-      entryCount: entries.length,
-      latestEntryId: typeof latestEntry?.id === "string" ? latestEntry.id : null,
-      leafId: leafId ?? null,
-    });
-    const sessionName = sm.getSessionName();
-    const firstUserEntry = entries.find((entry) => entry.type === "message" && entry.message.role === "user");
-    const firstUserMessage = firstUserEntry?.type === "message" ? firstUserEntry.message : undefined;
+    const options = {
+      deferThinking: searchParams.has("deferThinking"),
+      deferToolResultImages: searchParams.has("deferMedia"),
+      tail: Number.isFinite(rawTail) && rawTail > 0 ? Math.min(rawTail, 1000) : 50,
+      sessionId: id,
+    };
+    perf?.span("open");
 
-    const header = sm.getHeader();
-    let modified = header?.timestamp ?? new Date().toISOString();
-    try { modified = statSync(filePath).mtime.toISOString(); } catch { /* use header timestamp */ }
-    const parentSessionId = header?.parentSession
-      ? await resolveSessionIdByPath(header.parentSession)
-      : undefined;
-    const subagent = header
-      ? readSubagentRun(entries as never, header.id, filePath)
-      : null;
-    const toolNames = readSubagentSessionResources(entries as never)?.tools
-      ?? readSessionToolSelection(entries as never);
+    let snapshot;
+    if (liveSdk) {
+      const sm = liveSdk.inner.sessionManager;
+      const entries = sm.getEntries() as unknown as SessionEntry[];
+      const leafId = sm.getLeafId();
+      const header = sm.getHeader();
+      const projected = projectTreeForResponse(sm.getTree());
+      const tree = summaryTree ? toSummaryTree(projected) : projected;
+      perf?.span("tree");
+      const notices = readSessionTranscriptNotices({
+        entries, cwd: header?.cwd ?? "", leafId, models: liveSdk.inner.modelRuntime,
+      });
+      const context = attachTranscriptNotices(buildSessionContext(entries, leafId, options), notices);
+      perf?.span("context");
+      const firstUser = entries.find((entry) => entry.type === "message" && entry.message.role === "user");
+      const content = firstUser?.type === "message" && firstUser.message.role === "user" ? firstUser.message.content : "";
+      let modified = header?.timestamp ?? new Date().toISOString();
+      try { modified = statSync(filePath).mtime.toISOString(); } catch { /* use header timestamp */ }
+      snapshot = {
+        header, modified, leafId, tree, context, name: sm.getSessionName(),
+        firstMessage: typeof content === "string" ? content : content.find((block) => block.type === "text")?.text,
+        stats: computeSessionStats(entries), totalActiveMs: computeSessionTotalActiveMs(entries),
+        subagent: header ? readSubagentRun(entries, header.id, filePath) : null,
+        toolNames: readSubagentSessionResources(entries)?.tools ?? readSessionToolSelection(entries),
+        snapshotRevision: computeSessionRevision({
+          filePath, sourceId: `runtime:${liveSdk.inner.sessionId}${notices ? "+notices" : ""}`,
+          entryCount: entries.length, latestEntryId: entries.at(-1)?.id ?? null, leafId,
+        }),
+      };
+    } else {
+      snapshot = filePath ? withIndexedTranscript(filePath, (index, bytes) => {
+        const diskLeaf = getRpcSessionLeafIdOnDisk(id);
+        const leafId = diskLeaf === undefined ? index.entries.at(-1)?.id ?? null : diskLeaf;
+        const tree = buildIndexedSessionTree(index);
+        perf?.span("tree");
+        const notices = readSessionTranscriptNotices({ entries: index.entries, cwd: index.header.cwd, leafId });
+        const context = attachTranscriptNotices(buildIndexedSessionContext(index, bytes, leafId, options), notices);
+        perf?.span("context");
+
+        const subagentEntries: SessionEntry[] = [];
+        const meta = index.custom.get(SUBAGENT_META_TYPE)?.[0];
+        if (meta) {
+          subagentEntries.push(readIndexedSubagentEntry(bytes, meta));
+          const status = index.custom.get(SUBAGENT_STATUS_TYPE)?.at(-1);
+          const result = index.custom.get(SUBAGENT_RESULT_TYPE)?.at(-1);
+          const lifecycle = (status?.start ?? -1) > (result?.start ?? -1) ? status : result;
+          if (lifecycle) subagentEntries.push(readIndexedSubagentEntry(bytes, lifecycle));
+        }
+        const toolNames = readSubagentSessionResources(subagentEntries)?.tools
+          ?? readSessionToolSelection((index.custom.get(TOOL_SELECTION_TYPE) ?? [])
+            .map((row) => readIndexedToolSelectionEntry(bytes, row)));
+        return {
+          header: index.header, modified: index.modified, name: index.name, firstMessage: index.firstMessage,
+          leafId, tree, context, stats: index.stats, totalActiveMs: index.totalActiveMs,
+          subagent: readSubagentRun(subagentEntries, index.header.id, filePath), toolNames,
+          snapshotRevision: computeSessionRevision({
+            // Include the indexed descriptor's identity, not just the path's stat:
+            // an atomic rewrite can replace the path while the old fd stays valid.
+            filePath, sourceId: `disk:${index.stamp}${notices ? "+notices" : ""}`,
+            entryCount: index.entries.length, latestEntryId: index.entries.at(-1)?.id ?? null, leafId,
+          }),
+        };
+      }) : null;
+    }
+    perf?.span("stats");
+
+    if (!snapshot) {
+      // Bolt can be live before pi writes its first durable turn.
+      const transient = liveRpc && "getTransientInfo" in liveRpc ? liveRpc.getTransientInfo(true) : undefined;
+      if (!transient) return NextResponse.json({ error: "Session not found" }, { status: 404 });
+      const response = jsonResponse(req, {
+        sessionId: id, filePath, info: (await attachSessionProjectInfo([transient]))[0],
+        leafId: null, tree: [], treeFormat: "summary", snapshotRevision: null,
+        context: buildSessionContext([], null, options), stats: computeSessionStats([]), totalActiveMs: 0,
+      });
+      return perf?.attach(response) ?? response;
+    }
+
+    const { header, modified, name, firstMessage, leafId, tree, context, stats, totalActiveMs,
+      snapshotRevision, subagent, toolNames } = snapshot;
+    const parentSessionId = header?.parentSession ? await resolveSessionIdByPath(header.parentSession) : undefined;
     const info = header ? (await attachSessionProjectInfo([{
       path: filePath,
       id: header.id,
       cwd: header.cwd ?? "",
-      name: sessionName,
+      name,
       created: header.timestamp,
       modified,
       messageCount: stats.totalMessages,
-      firstMessage: firstUserMessage
-        ? (() => {
-            const c = (firstUserMessage as { content: unknown }).content;
-            return typeof c === "string" ? c : (Array.isArray(c) ? (c.find((b: { type: string }) => b.type === "text") as { text: string } | undefined)?.text ?? "" : "") || "(no messages)";
-          })()
-        : "(no messages)",
+      firstMessage: firstMessage || "(no messages)",
       parentSessionId,
       ...(subagent
         ? { relation: { kind: "subagent" as const, parentSessionId: subagent.parentSessionId, profile: subagent.profile, description: subagent.description, status: liveRpc?.isRunning() ? "running" as const : subagent.status } }
@@ -135,39 +159,13 @@ export async function GET(
       transient: !filePath || !existsSync(filePath),
     }]))[0] : null;
 
-    return perf?.attach(jsonResponse(
-      req,
-      {
-        sessionId: id,
-        filePath,
-        info,
-        leafId,
-        tree,
-        ...(summaryTree ? { treeFormat: "summary" as const } : {}),
-        snapshotRevision,
-        context,
-        stats,
-        totalActiveMs,
-        ...(toolNames !== undefined ? { toolNames } : {}),
-        ...(wrapperRebuilt ? { wrapperRebuilt: true } : {}),
-      },
-    )) ?? jsonResponse(
-      req,
-      {
-        sessionId: id,
-        filePath,
-        info,
-        leafId,
-        tree,
-        ...(summaryTree ? { treeFormat: "summary" as const } : {}),
-        snapshotRevision,
-        context,
-        stats,
-        totalActiveMs,
-        ...(toolNames !== undefined ? { toolNames } : {}),
-        ...(wrapperRebuilt ? { wrapperRebuilt: true } : {}),
-      },
-    );
+    const response = jsonResponse(req, {
+      sessionId: id, filePath, info, leafId, tree, snapshotRevision, context, stats, totalActiveMs,
+      ...(summaryTree ? { treeFormat: "summary" as const } : {}),
+      ...(toolNames !== undefined ? { toolNames } : {}),
+      ...(wrapperRebuilt ? { wrapperRebuilt: true } : {}),
+    });
+    return perf?.attach(response) ?? response;
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

@@ -10,14 +10,18 @@ import { normalizeToolCalls } from "./normalize";
 import { withoutMessageSignatures } from "./message-signatures";
 import { getThinkingPreview, isMessageGroupAnchor } from "./message-display";
 import { projectIdentityKey } from "./project-identity";
+import { projectTreeForResponse, toSummaryTree, type SummaryTreeNode } from "./project-tree";
 import { sessionPathKey } from "./session-path";
 import { skillExpansionToCommand } from "./slash-display";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
+import { readIndexedPageEntry, type IndexedImageInfo, type TranscriptIndex } from "./transcript-index";
+import type { TranscriptBytes } from "./transcript-jsonl";
 import { resolveProject, type ProjectInfo } from "./worktree";
 import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
 import { checkSessionMembership, listSessionsIncremental, scanSessionFileInfo, type ScannedSessionInfo } from "./session-list-scanner";
 
 export { getAgentDir };
+export { readIndexedSessionStats, readLatestIndexedCustomEntry } from "./transcript-index";
 
 const SESSION_HEADER_MAX_BYTES = 64 * 1024;
 const SESSION_RELATION_MAX_BYTES = 256 * 1024;
@@ -680,29 +684,42 @@ export function getLatestModelChange(entries: SessionEntry[]): SessionContext["m
   return null;
 }
 
-function getSessionSettings(entries: SessionEntry[], leafId?: string | null): Pick<SessionContext, "thinkingLevel" | "model"> {
-  if (leafId === null) return { thinkingLevel: "off", model: null };
-  const branch = sliceActiveBranch(entries, leafId ?? null, entries.length);
+type EntryLookup = (id: string) => SessionEntry | undefined;
+
+function parentOf(entry: SessionEntry | undefined, lookup: EntryLookup): SessionEntry | undefined {
+  return entry?.parentId ? lookup(entry.parentId) : undefined;
+}
+
+function* ancestors(leaf: SessionEntry | undefined, lookup: EntryLookup): IterableIterator<SessionEntry> {
+  const seen = new Set<string>();
+  for (let current = leaf; current && !seen.has(current.id); current = parentOf(current, lookup)) {
+    seen.add(current.id);
+    yield current;
+  }
+}
+
+function getSessionSettings(lookup: EntryLookup, leaf: SessionEntry | undefined): Pick<SessionContext, "thinkingLevel" | "model"> {
   let thinkingLevel: string | undefined;
+  let explicitModel: SessionContext["model"] | undefined;
   let responseModel: SessionContext["model"] | undefined;
 
-  for (let i = branch.length - 1; i >= 0 && (thinkingLevel === undefined || responseModel === undefined); i--) {
-    const entry = branch[i];
+  for (const entry of ancestors(leaf, lookup)) {
     if (thinkingLevel === undefined && entry.type === "thinking_level_change") {
       thinkingLevel = entry.thinkingLevel;
     }
-    if (responseModel === undefined && entry.type === "message" && entry.message.role === "assistant") {
-      const message = entry.message as { provider?: unknown; model?: unknown };
-      if (typeof message.provider === "string" && typeof message.model === "string") {
-        responseModel = { provider: message.provider, modelId: message.model };
+    if (!explicitModel && entry.type === "model_change") {
+      explicitModel = { provider: entry.provider, modelId: entry.modelId };
+    }
+    if (!explicitModel && !responseModel && entry.type === "message" && entry.message.role === "assistant") {
+      const { provider, model } = entry.message;
+      if (typeof provider === "string" && typeof model === "string") {
+        responseModel = { provider, modelId: model };
       }
     }
+    if (explicitModel && thinkingLevel !== undefined) break;
   }
 
-  return {
-    thinkingLevel: thinkingLevel ?? "off",
-    model: getLatestModelChange(branch) ?? responseModel ?? null,
-  };
+  return { thinkingLevel: thinkingLevel ?? "off", model: explicitModel ?? responseModel ?? null };
 }
 
 export interface BuildSessionContextOptions {
@@ -719,33 +736,90 @@ export function buildSessionContext(
   leafId?: string | null,
   options: BuildSessionContextOptions = {},
 ): SessionContext {
-  const { tail, excludeLeaf } = options;
-  // History pages retain the original branch order, including compacted messages.
-  // SDK context filtering can drop a page's messages when firstKeptEntryId is outside it.
-  const sliced = leafId === null ? [] : sliceActiveBranch(
-    entries, leafId ?? null, tail && tail > 0 ? tail : entries.length, excludeLeaf,
-  );
-  const hasMore = Boolean(tail && tail > 0 && sliced[0]?.parentId);
-  const turnsBefore = hasMore ? countTurnsBefore(entries, sliced[0]) : 0;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const leaf = leafId === null ? undefined : leafId ? byId.get(leafId) : entries.at(-1);
+  return buildSessionPage((id) => byId.get(id), leaf, entries.length, options,
+    (entry) => entryToUiMessage(entry, options));
+}
 
-  // Convert messages and their IDs together to keep fork/navigation targets aligned.
+export function buildIndexedSessionContext(
+  index: TranscriptIndex,
+  bytes: TranscriptBytes,
+  leafId?: string | null,
+  options: BuildSessionContextOptions = {},
+): SessionContext {
+  const leaf = leafId === null ? undefined : leafId ? index.byId.get(leafId)?.meta : index.entries.at(-1);
+  return buildSessionPage((id) => index.byId.get(id)?.meta, leaf, index.entries.length, options, (meta) => {
+    // Metadata affects coverage but doesn't render. Don't hydrate system prompts,
+    // context edits and custom data just because they fall in the raw window.
+    switch (meta.type) {
+      case "message": if (meta.message.role === "system") return null; break;
+      case "branch_summary": if (!meta.summary) return null; break;
+      case "compaction":
+      case "custom_message": break;
+      default: return null;
+    }
+    const { entry, images } = readIndexedPageEntry(bytes, index.byId.get(meta.id)!, options);
+    return entryToUiMessage(entry, options, images);
+  });
+}
+
+/** Cold navigation never hydrates message bodies from other branches or pages. */
+export function buildIndexedSessionTree(index: TranscriptIndex): SummaryTreeNode[] {
+  type Node = {
+    entry: SummaryTreeNode["entry"] & { message?: { role: string; content: string } };
+    children: Node[];
+  };
+  const nodes = new Map<string, Node>();
+  for (const { meta, preview } of index.rows) {
+    const { id, type, timestamp, parentId } = meta;
+    nodes.set(id, { entry: {
+      id, type, parentId, timestamp,
+      ...(meta.type === "message" && preview ? { message: { role: meta.message.role, content: preview.text } } : {}),
+    }, children: [] });
+  }
+  const roots: Node[] = [];
+  for (const node of nodes.values()) {
+    const { id, parentId } = node.entry;
+    const parent = parentId && parentId !== id ? nodes.get(parentId) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  for (const node of nodes.values()) {
+    // Match the SDK's navigation ordering, including branches appended later.
+    node.children.sort((a, b) => Date.parse(a.entry.timestamp) - Date.parse(b.entry.timestamp));
+  }
+  return toSummaryTree(projectTreeForResponse(roots));
+}
+
+function buildSessionPage(
+  lookup: EntryLookup,
+  leaf: SessionEntry | undefined,
+  entryCount: number,
+  options: BuildSessionContextOptions,
+  toUiMessage: (entry: SessionEntry) => AgentMessage | null,
+): SessionContext {
+  const { tail, excludeLeaf } = options;
+  // Keep the original branch, including compacted messages. This is raw
+  // history for the chat, not the SDK's compaction-aware model input.
+  const sliced = sliceBranch(lookup, excludeLeaf ? parentOf(leaf, lookup) : leaf,
+    tail && tail > 0 ? tail : entryCount);
+  const hasMore = Boolean(tail && tail > 0 && sliced[0]?.parentId);
+  const turnsBefore = hasMore ? countTurnsBefore(lookup, sliced[0]) : 0;
+
   const messages: AgentMessage[] = [];
   const entryIds: string[] = [];
   for (const entry of sliced) {
-    const m = entryToUiMessage(entry, options);
-    if (m) {
-      messages.push(m);
+    const message = toUiMessage(entry);
+    if (message) {
+      messages.push(message);
       entryIds.push(entry.id);
     }
   }
 
   return {
-    messages,
-    entryIds,
-    oldestEntryId: sliced[0]?.id ?? null,
-    hasMore,
-    turnsBefore,
-    ...getSessionSettings(entries, leafId),
+    messages, entryIds, oldestEntryId: sliced[0]?.id ?? null, hasMore, turnsBefore,
+    ...getSessionSettings(lookup, leaf),
   };
 }
 
@@ -773,15 +847,11 @@ function turnAnchorShape(entry: SessionEntry): Parameters<typeof isMessageGroupA
  * the chat would group by (#791). The minimap numbers loaded turns from it, so
  * a turn keeps its number as older pages load.
  */
-function countTurnsBefore(entries: SessionEntry[], oldest: SessionEntry): number {
-  const byId = new Map<string, SessionEntry>();
-  for (const e of entries) byId.set(e.id, e);
+function countTurnsBefore(lookup: EntryLookup, oldest: SessionEntry): number {
   let turns = 0;
-  let current = oldest.parentId ? byId.get(oldest.parentId) : undefined;
-  while (current) {
-    const shape = turnAnchorShape(current);
+  for (const entry of ancestors(parentOf(oldest, lookup), lookup)) {
+    const shape = turnAnchorShape(entry);
     if (shape && isMessageGroupAnchor(shape)) turns++;
-    current = current.parentId ? byId.get(current.parentId) : undefined;
   }
   return turns;
 }
@@ -823,26 +893,22 @@ export function sliceActiveBranch(
   excludeLeaf = false,
 ): SessionEntry[] {
   if (tail <= 0) return entries;
-  const byId = new Map<string, SessionEntry>();
-  for (const e of entries) byId.set(e.id, e);
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const lookup: EntryLookup = (id) => byId.get(id);
+  const leaf = leafId ? lookup(leafId) : entries.at(-1);
+  return sliceBranch(lookup, excludeLeaf ? parentOf(leaf, lookup) : leaf, tail);
+}
 
-  let leaf = leafId ? byId.get(leafId) : entries[entries.length - 1];
-  // Pagination: `before` is the oldest entry already loaded, so the next page
-  // must start at its parent to avoid duplicating `before` when prepended.
-  if (excludeLeaf) leaf = leaf?.parentId ? byId.get(leaf.parentId) : undefined;
-  if (!leaf) return [];
+function sliceBranch(lookup: EntryLookup, leaf: SessionEntry | undefined, tail: number): SessionEntry[] {
   const chain: SessionEntry[] = [];
-  let current: SessionEntry | undefined = leaf;
   let visible = 0;
   const rawCap = rawWindowCap(tail);
-  while (current) {
-    chain.push(current);
-    if (countsTowardTail(current)) visible++;
+  for (const entry of ancestors(leaf, lookup)) {
+    chain.push(entry);
+    if (countsTowardTail(entry)) visible++;
     if (visible >= tail || chain.length >= rawCap) break;
-    current = current.parentId ? byId.get(current.parentId) : undefined;
   }
-  chain.reverse();
-  return chain;
+  return chain.reverse();
 }
 function parseEntryTimestamp(timestamp: string): number | undefined {
   const parsed = Date.parse(timestamp);
@@ -875,6 +941,7 @@ function deferToolResultBase64Images(
   message: AgentMessage,
   sessionId: string | undefined,
   entryId: string,
+  indexedImages?: ReadonlyMap<number, IndexedImageInfo>,
 ): AgentMessage {
   if (message.role !== "toolResult") return message;
 
@@ -882,7 +949,7 @@ function deferToolResultBase64Images(
   let bytes = 0;
   const mimes = new Set<string>();
   const content = message.content.flatMap((block, blockIndex) => {
-    const image = base64ImageInfo(block);
+    const image = indexedImages?.get(blockIndex) ?? base64ImageInfo(block);
     if (!image) return [block];
 
     // Keep the initial history response small, but preserve an image block that
@@ -923,6 +990,7 @@ function deferToolResultBase64Images(
 function entryToUiMessage(
   entry: SessionEntry,
   options: BuildSessionContextOptions,
+  indexedImages?: ReadonlyMap<number, IndexedImageInfo>,
 ): AgentMessage | null {
   // Supported message roles: user, assistant, toolResult, bashExecution.
   // bashExecution messages enter the case "message" branch (entry.type === "message").
@@ -936,7 +1004,7 @@ function entryToUiMessage(
       if (entry.message.role === "system") return null;
       const displayMessage = withoutMessageSignatures(entry.message);
       let message = options.deferToolResultImages
-        ? deferToolResultBase64Images(normalizeToolCalls(displayMessage), options.sessionId, entry.id)
+        ? deferToolResultBase64Images(normalizeToolCalls(displayMessage), options.sessionId, entry.id, indexedImages)
         : normalizeToolCalls(displayMessage);
       const legacyContent = message.role === "assistant" ? (message as { content: unknown }).content : undefined;
       if (typeof legacyContent === "string") {

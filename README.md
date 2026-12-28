@@ -71,7 +71,11 @@ For port and hostname, command-line options override the corresponding environme
 | `PI_WEB_SKIP_VERSION_CHECK=1` | Disable Pi Web update checks | Unset |
 | `PI_WEB_ALLOWED_HOSTS` | Additional exact proxy or custom hostnames, comma-separated | Unset |
 | `PI_WEB_PASSWORD` | Enable browser password login; API clients may use Basic Auth with username `pi` | Authentication disabled |
-| `PI_WEB_IDLE_TIMEOUT_MS` | Session idle timeout in milliseconds, up to `2147483647`; `0` disables idle shutdown; invalid or out-of-range values use the default | `600000` (10 min) |
+| `PI_WEB_IDLE_TIMEOUT_MS` | Session idle timeout in milliseconds, up to `2147483647`; `0` disables the timer | `600000` (10 min) |
+| `PI_WEB_MAX_IDLE_SESSIONS` | Saved idle runtimes to keep between sweeps; `0` reclaims all eligible idle runtimes | `8` |
+| `PI_WEB_IDLE_PRESSURE_PERCENT` | Reclaim all eligible idle runtimes when cgroup working-set or Node heap usage reaches this percentage of its limit; `0` disables the pressure check | `80` |
+| `PI_WEB_SSE_BACKLOG_LIMIT_BYTES` | Maximum queued event bytes per chat stream | `16777216` (16 MiB) |
+| `PI_WEB_SSE_GLOBAL_LIMIT_BYTES` | Maximum queued event bytes across chat streams in the web process | `67108864` (64 MiB) |
 | `PI_WEB_SHUTDOWN_DEADLINE_MS` | How long extensions get to handle `session_shutdown` before a closing session is disposed anyway, in milliseconds up to `2147483647`; `0`, invalid or out-of-range values use the default | `5000` (5 s) |
 
 Set `PI_WEB_APP_NAME` before starting the server (for example, `PI_WEB_APP_NAME='Work Pi' pi-web`). After changing it, restart the server to serve the new manifest; no rebuild is required. Updates to the name of an already installed PWA are managed by the browser and are not guaranteed to appear immediately. This does not change the page title or icons.
@@ -82,6 +86,21 @@ For example:
 pi-web --help
 pi-web -p 8080 -H 0.0.0.0 --no-open
 ```
+
+### Try Pi-Bolt in one workspace
+
+The in-process Pi SDK is the default. On Linux or macOS, you can run new sessions in one workspace through an installed `pi-bolt` executable:
+
+```bash
+PI_WEB_SESSION_BACKEND=bolt \
+PI_WEB_BOLT_WORKSPACE=/absolute/path/to/workspace \
+PI_WEB_BOLT_BIN=/absolute/path/to/pi-bolt \
+pi-web --no-open
+```
+
+Use a trusted executable. If `PI_WEB_BOLT_BIN` is omitted, Pi Web uses `pi-bolt` on `PATH`. Start with a build based on the Pi version bundled by Pi Web (Pi 1.2.0 here; see [Bolt v0.9.2](https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v0.9.2)). The backend checks that the CLI loads and answers the Pi Web RPC bridge before it accepts a prompt. You can run the worker integration test against a specific binary with `PI_WEB_TEST_BOLT_BIN=/absolute/path/to/pi-bolt`.
+
+Existing SDK sessions keep their backend. Sessions created through Bolt use the same JSONL format and resume through Bolt while the workspace is opted in. Remove `PI_WEB_SESSION_BACKEND` and restart Pi Web to return to the SDK. The preview supports Pi's built-in tools and providers configured through Pi's model and credential files. MCP, third-party extensions, extension-provided models, Pi Web's built-in subagents and `ask_user` still need the SDK. The worker shares the web server's container memory limit.
 
 ### Remote Access
 

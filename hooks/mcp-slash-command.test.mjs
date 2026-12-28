@@ -58,6 +58,7 @@ function hook({ commands = [], pending = null, getCommands = async () => ({ comm
   const scope = {
     sessionIdRef: { current: "session-1" },
     ensureNewSession: async () => "session-1",
+    ensureEventsConnected: async () => {},
     addNotice: (notice) => calls.notices.push(notice),
     onOpenSettings: openSettings ? (section) => calls.opened.push(section) : undefined,
     bareMcpOpensSettings,
